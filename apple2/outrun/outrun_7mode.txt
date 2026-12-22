@@ -1,0 +1,5743 @@
+; ============================================================================
+; OUTRUN 60HZ (7-MODE EDITION) - Apple ][ / ][+ / //e / //c / IIgs
+; Origin: $4000 (10,818B)  |  Compatible with Merlin32 / standard 6502 assemblers
+;
+; 7 VIDEO MODES (keys 1-7 direct, V to cycle; default 6 = LO/HI):
+;   1 = TEXT   : Pure Text Page 1 ($0400-$07FF)
+;   2 = LORES  : Pure Lo-Res Page 2 ($0800-$0BFF)
+;   3 = HIRES  : Pure Hi-Res Page 1 ($2000-$3FFF)
+;   4 = TXT/LO : 60Hz flip Text P1 <-> Lo-Res P2 (optional C keepalive)
+;   5 = TXT/HI : 60Hz flip Text P1 <-> HGR1 (plain TXTSET; keeps 7.5 FPS)
+;   6 = LO/HI  : 60Hz flip Lo-Res P2 <-> HGR1 (default, luminance-matched)
+;   7 = LH/HI  : Mid-screen raster split (rows 0-13 LO/HI, rows 14-19 solid HGR1)
+;
+; Build & verify: build_and_verify_outrun_7mode.py
+;   Outputs: outrun_7mode.dsk (2-stage boot), .d13, .woz (triple-boot), _apple2ts.txt
+;   Note: KA_EN ('C' HBL colorburst keepalive for TXT/LO) defaults to 0 (OFF)
+;         for ][+ Rev 4 compatibility; press C on //e (with FB) to toggle ON.
+;   Note: Relocated to $4000+ and zeroes $1400-$1BFF on startup to avoid the
+;         Apple ][+ Rev 4 A12=1 floating-bus quirk.
+;
+; ----------------------------------------------------------------------------
+; ARCHITECTURE & STRICT VBL TIMING BUDGET (4,550 CYCLES MAX PER 60HZ FRAME!)
+; ----------------------------------------------------------------------------
+; On an NTSC Apple II, each 59.9227 Hz video frame is 262 scanlines x 65 CPU
+; cycles = 17,030 cycles total:
+;   - Active display: 192 scanlines = 12,480 cycles
+;   - Vertical Blank (VBL): 70 scanlines = 4,550 cycles
+;
+; To blend crisp 40x24 Text or luminance-matched HGR1 details over colorful
+; 40x40 Lo-Res graphics WITHOUT tearing, we lock to VBL start, flip display
+; mode/page IMMEDIATELY, and pipeline one game tick (7.5 FPS physics/geometry)
+; across 8 VBL-locked 60Hz phases:
+;   Phase 0 (Even): APPLY_INPUT + UPDATE_PHYSICS + COMPUTE_ROAD +
+;                   Lo-Res Mtns & Row 0 (or HGR1 Mtns & Rows 0..3 in TXT/HI)
+;   Phase 1 (Odd):  SYNC_MODE_CHANGE (if MODE_DIRTY) + Active Mode Mtns &
+;                   Rows 0..3 + DRAW_HUD_STATS + PLAY_AUDIO
+;   Phase 2 (Even): Lo-Res Sky Banner & Rows 1..6 (or HGR1 Banner & Rows 4..9
+;                   in TXT/HI) + ERASE_OLD_CHK_HI
+;   Phase 3 (Odd):  Active Mode Sky Banner & Rows 4..9 + PLAY_AUDIO
+;   Phase 4 (Even): Lo-Res Rows 7..13 (or HGR1 Rows 10..13 in TXT/HI)
+;   Phase 5 (Odd):  Active Mode Rows 10..13 + READ_PADDLE_X (<= 2,816 cyc max)
+;   Phase 6 (Even): DRAW_LORES_OVERLAYS (or DRAW_HGR_OVERLAYS in TXT/HI)
+;   Phase 7 (Odd):  Active Mode Overlays + SAVE_OLD_GEOM
+;
+; ----------------------------------------------------------------------------
+; 4-FAMILY VBL SYNC & MODE 7 (LH/HI) MID-SCREEN RASTER SPLIT (ROW 14, V=112)
+; ----------------------------------------------------------------------------
+; START auto-detects machine model using Apple II Tech Note #7:
+;   - $FBB3 != $06 (Apple ][ / ][+): IS_IIE = 0 -> Cycle-accurate Floating Bus
+;     VBL via LDA $C053 (MIXSET) watching invisible screen-hole sentinels:
+;       * $0478..$047F, $0878..$087F, $2078..$3C78 = $5A (V=0..7 & V=192..199)
+;       * $07F8..$07FF, $0BF8..$0BFF, $23F8..$3FF8 = $7F (V=56..63 & V=248..261)
+;     WAIT_VBL_IIP waits for $7F (9-cycle loop, gcd(9,65)=1) then counts
+;     17-cycle loops (gcd(17,65)=1) until $5A (rejects Y==0 short V=248->0 gap;
+;     accepts Y>=1 long V=56->192 gap = exact start of VBL!).
+;     LH/HI split skips PH7 + V=192..199, locks via LDA MIXSET/CMP #$5A, PAD=6.
+;   - $FBB3 == $06 & $FBC0 == $00 (Apple //c / //c+): IS_IIE = 2 -> SEI, enable
+;     IOU VBL latch ($C07E/$C05B/$C07F), poll $C019 bit 7 == 1, clear via $C070
+;     (PTRIG/CLRVBL); EXIT_GAME disables VBL ($C05A) and restores CLI cleanly!
+;     LH/HI split (SPLIT_IIC_EARLY): counts 181 lines + PAD=11 from V=192 latch.
+;   - $FBB3 == $06 & SEC/JSR $FE1F -> BCC (Apple IIgs): IS_IIE = 3 -> polls
+;     inverted hardware RDVBL ($C019 bit 7 == 1 during VBL, 0 active display),
+;     clears $C029 bit 7 (standard Apple II video) and $C035 bits 0, 1 & 5
+;     (enables Text P1 + HGR1 + ROM 03 P2 shadowing). Drops to 1.023 MHz on
+;     2.8 MHz ROM 01/00 machines for audio, paddle, and LH/HI split delay.
+;     LH/HI split: locks to inverted RDVBL 1->0 edge (V=0), PAD=10.
+;   - Otherwise (Apple //e): IS_IIE = 1 -> polls hardware RDVBL ($C019 bit 7
+;     == 0 during VBL, 1 active display). Probes floating bus (NO_FLICKER bit 7)
+;     so emulators without FB safely skip KEEPALIVE_COLORBURST and LH/HI split.
+;     LH/HI split: runs right after .SW_L at V=192, locks to RDVBL 0->1 (V=0),
+;     PAD=10 (zero missed-V=0 frames).
+;   EXIT_GAME restores $07F8 = $FF after HOME so slot ROM state stays clean.
+;
+; ----------------------------------------------------------------------------
+; ANTI-LCD IMAGE RETENTION (DC-BALANCED GAME OVER) & DISPLAY NOTES
+; ----------------------------------------------------------------------------
+; 1) Pure Unbroken 60Hz Cadence, Low-Contrast Plaques & LCD Idle Screensaver:
+;    Active gameplay (MAIN_LOOP), TITLE_SCREEN, and GAME_OVER all run at pure
+;    unbroken 60Hz (Text P1 <-> Lo-Res P2 on every single VBL) for minimal
+;    flicker. Static plaques use mid-tone Medium Blue ($66) headers/borders
+;    and Dark Gray ($55) interiors to minimize 60Hz luminance swing.
+;    LCD-Safe Idle Screensaver: After 180 VBLs (~3.0s) idle on TITLE_SCREEN
+;    or GAME_OVER, the display automatically locks onto solid non-flickering
+;    Text Page 1 (TXTSET + TXTPAGE1) — zero flicker and zero LCD DC bias!
+;    Even if left unattended mid-race, TIME:28 expires in ~29s -> GAME OVER ->
+;    solid Text mode 3s later (~32s total), preventing LCD retention!
+; 2) Explicit Full-Screen Page 1 & Page 2 Wipe (NEW_GAME):
+;    NEW_GAME explicitly clears all 24 rows of Text Page 1 ($0400-$07FF -> $A0)
+;    and Lo-Res Page 2 ($0800-$0BFF -> $00/$A0) directly without relying on ROM
+;    HOME ($FC58) or $20-$23 text window bounds, and resets Apple //e memory
+;    soft switches ($C000/$C002/$C004/$C008/$C00C).
+; 3) Emulator vs LCD Slow Dim/Bright Beat:
+;    Apple II NTSC runs at 59.9227 Hz vs 60.0000 Hz browser/LCD monitors,
+;    producing a harmless 0.0773 Hz (~12.9s) beat on browser emulators only
+;    (does not occur on a real Apple II CRT).
+;
+; ----------------------------------------------------------------------------
+; COMPATIBILITY, AUDIO, CHECKPOINTS & CONTROLS
+; ----------------------------------------------------------------------------
+; - 100% Apple ][+ 64-char uppercase ASCII ($A0-$DF); preserves ROM Zero Page
+;   $20-$3F and Applesoft CHRGET ($B1-$C8) so Reset -> PR#6 always works cleanly!
+; - VSync-safe multi-frame audio runs ONLY on Odd Phases 1 & 3 (< 1,450 cyc):
+;   speed-pitched engine rev, LFSR crash crunch, gravel, brake squeal, chime.
+; - Approaching checkpoint: checkered White/Gray Lo-Res line + '====' Text
+;   line rushes from horizon (row 0 -> 13); crossing displays centered upper-sky
+;   "* CHECKPOINT! +16 SEC *" banner (Row 2) for ~2.6s then restores sky.
+;
+; Controls:
+;   Keyboard: A/D (or J/L) Steer, W/I Gas, S/K Brake
+;   Joystick/Paddle: PDL0 ($C064) proportional steer, PB0 ($C061) Gas,
+;                    PB1 ($C062) Brake (auto-enables on PB0/PB1 press; returns
+;                    to Keyboard on A/D/W/S; Space/Return/PB0 restarts Game Over)
+;   Toggles:  P = toggle KEY/JOY mode, M = toggle Sound SND/OFF, Q = Quit
+; ============================================================================
+
+        ORG $4000
+
+; --- Zero Page Variables (keeps $20-$3F completely free for Apple II ROM) ---
+FLICKER     = $00          ; 0 = Display Text P1 / Draw LoRes P2; 1 = vice versa
+TICK        = $01          ; Free-running 60Hz counter
+SFX_REQ     = $02          ; Deferred SFX (0=none, 1=rumble, 2=crash, 3=chkpt)
+QUIT_FLAG   = $03          ; Non-zero exits cleanly to Monitor
+THROTTLE    = $04          ; 1 = Gas engaged, 0 = Coasting/Braking
+SPEED       = $05          ; Car speed (0..180 MPH)
+SPEED_ACC   = $06          ; Fractional distance accumulator
+ROAD_POS    = $07          ; Scrolling road phase (0..255)
+SEG_DIST    = $08          ; Distance counter within current track segment
+SEG_IDX     = $09          ; Track segment index (0..15)
+
+SCR_PTR     = $0A          ; 2-byte screen row pointer ($0A-$0B)
+ROAD_CURVE  = $0C          ; Signed current road curve (-5..+5)
+PLAYER_X    = $0D          ; Signed player offset from road center (-24..+24)
+STEER_VIS   = $0E          ; Lateral Ferrari screen offset (-6..+6 -> cols 11..27!)
+BG_OFF      = $0F          ; Horizon parallax scroll offset (0..31)
+
+ROW_I       = $10          ; Current road row loop index (0..13)
+TMP_L       = $11          ; New left road edge column (signed)
+TMP_R       = $12          ; New right road edge column (signed)
+TMP_C       = $13          ; New road center column (signed)
+TMP_G       = $14          ; Grass Lo-Res byte ($CC or $44)
+TMP_K       = $15          ; Curb Lo-Res byte ($11 or $FF)
+TMP_STRIPE  = $16          ; 0 or 1 stripe bit for current row
+TMP_X       = $17          ; Temp X col / range start
+TMP_Y       = $18          ; Temp Y col / range end
+TMP_COL     = $19          ; Temp color / char
+CURVE_LO    = $1A          ; 16-bit quadratic curve integrator X lo
+CURVE_HI    = $1B          ; 16-bit quadratic curve integrator X hi
+DX_LO       = $1C          ; 16-bit quadratic curve slope lo
+DX_HI       = $1D          ; 16-bit quadratic curve slope hi
+CRASH_TMR   = $1E          ; Post-crash flash/grace timer
+SEC_TMR     = $1F          ; 30Hz -> 1 second countdown divider
+
+; --- Computed Road Geometry (14 rows: 0=horizon row 6 .. 13=bottom row 19) ---
+ROAD_CX     = $40          ; $40..$4D: Current signed road center col per row
+ROAD_ST     = $4E          ; $4E..$5B: Stripe phase (bit 0) + palm flag (bit 1)
+LAST_BG_LO  = $5C          ; Cached BG_OFF for Lo-Res Page 2 mountains
+LAST_BG_TX  = $5D          ; Cached BG_OFF for Text Page 1 mountains
+PREV_BAND   = $5E          ; Previous stripe band for exact 1-palm placement
+OLD_FER_LO  = $5F          ; Previous Ferrari left col on Lo-Res Page 2 (11..23)
+PHASE       = $A0          ; 8-phase 60Hz pipeline (0..7 -> 7.5Hz physics, <4550 cyc/VBL!)
+OLD_FER_TX  = $A1          ; Previous Ferrari left col on Text Page 1 (11..23)
+ROW_END     = $A2          ; End row index (exclusive) for split road renderers
+NEW_FER_X   = $A3          ; Current Ferrari left col (11..23)
+KEY_LATCH   = $A4          ; Latched key from 60Hz poll, consumed cleanly in Phase 0!
+CRASH_SFX   = $A5          ; Multi-frame LFSR crash noise counter (6..0)
+CHK_SFX     = $A6          ; Multi-note ascending checkpoint arpeggio counter (4..0)
+AUD_TMP     = $A7          ; Scratch for audio pitch/loop
+IS_IIE      = $A8          ; VBL mode: 0=][/+ FltBus, 1=//e, 2=//c Latch, 3=IIgs Inv
+JOY_MODE    = $A9          ; 0 = Keyboard, 1 = Joystick / Paddle (PDL0 + PB0/PB1)
+PDL_VAL     = $AA          ; Latest PDL0 analog X reading (0..128, center ~64)
+GO_BTN_REL  = $AB          ; Game Over PB0 release latch (prevents accidental skip)
+MUTE_FLG    = $AC          ; 0 = Sound ON, 1 = Muted ('M' toggles!)
+CHK_ROW     = $AD          ; $FF = none, 0..13 = approaching checkpoint road row
+OLD_CHK_ROW = $AE          ; Previous frame CHK_ROW
+CHK_MSG_TMR = $AF          ; >0 = show sky "* CHECKPOINT! +16 SEC *" banner
+CHK_BAN_LO  = $EB          ; Cached sky banner state on Lo-Res P2 ($EB-$EF free ZP; avoids $B1 CHRGET!)
+CHK_BAN_TX  = $EC          ; Cached sky banner state on Text P1   ($EB-$EF free ZP; avoids $B1 CHRGET!)
+TITLE_FLG   = $ED          ; 1 = show "PRESS SPACE TO BEGIN" title banner on first boot ($EB-$EF free ZP!)
+IDLE_CNT    = $EE          ; 8-bit LCD-safe idle screensaver counter (180 VBLs = 3.0s @ 60Hz!)
+NO_FLICKER  = $EF          ; Bit 0: Solid LoRes ('F'); Bit 7: Real ][+/e FB (HBL Colorburst Keepalive)!
+
+; --- Traffic Cars (2 active cars: indices 0..1) ---
+CAR_Z       = $60          ; $60..$61: Depth row (0..13)
+CAR_ZF      = $62          ; $62..$63: Fractional depth accumulator
+CAR_LANE    = $64          ; $64..$65: Signed lane offset (-1, 0, +1)
+CAR_CLR     = $66          ; $66..$67: Lo-Res body color byte
+OLD_CROW    = $68          ; $68..$69: Previous rendered screen row (6..19)
+OLD_CX0     = $6A          ; $6A..$6B: Previous rendered left X col
+OLD_CW      = $6C          ; $6C..$6D: Previous rendered width (1, 2, 4)
+DDX_LO      = $6E          ; Precomputed ROAD_CURVE * 8 lo
+DDX_HI      = $6F          ; Precomputed ROAD_CURVE * 8 hi (sign-extended)
+
+; --- Score, Timer, Stage, PRNG, Scratch ---
+SCORE_LO    = $70          ; BCD score ones/tens
+SCORE_MID   = $71          ; BCD score hundreds/thousands
+SCORE_HI    = $72          ; BCD score 10k/100k
+TIME_BCD    = $73          ; BCD countdown seconds (00..99)
+STAGE_BCD   = $74          ; BCD stage number (01..99)
+RNG_SEED    = $75          ; 8-bit Galois LFSR PRNG
+BRAKE_TMR   = $76          ; Brake light timer
+SEG_CHK     = $77          ; Segments until next checkpoint (4..1)
+STEER_TMR   = $78          ; Holds visual lean for a few ticks
+OFFROAD_FLG = $79          ; Non-zero when tires are on grass
+TMP_W       = $7A          ; Temp car width
+TMP_CAR_X   = $7B          ; Temp car screen X
+TMP_ROW     = $7C          ; Temp screen row
+TMP_A       = $7D          ; Scratch byte / 2-byte ptr lo
+TMP_B       = $7E          ; Scratch byte / 2-byte ptr hi
+TMP_CNT     = $7F          ; Scratch counter
+
+; --- Previous Frame Geometry (shared by incremental Lo-Res & Text renderers) ---
+OLD_CX      = $80          ; $80..$8D: Previous frame ROAD_CX
+OLD_ST      = $8E          ; $8E..$9B: Previous frame ROAD_ST
+TMP_OL      = $9C          ; Previous left road edge column
+TMP_OR      = $9D          ; Previous right road edge column
+TMP_OC      = $9E          ; Previous center column
+TMP_OST     = $9F          ; Previous stripe/palm flags
+
+; --- Hi-Res Page 1 ($2000-$3FFF) scanline pointers (even frame, continuous colorburst!) ---
+H_P0        = $D0          ; $D0..$DF: 8 scanline pointers (sub-lines 0..7)
+H_P1        = $D2
+H_P2        = $D4
+H_P3        = $D6
+H_P4        = $D8
+H_P5        = $DA
+H_P6        = $DC
+H_P7        = $DE
+H_GE        = $E0          ; Ground even-col byte
+H_GO        = $E1          ; Ground odd-col byte
+H_KE        = $E2          ; Curb even-col byte
+H_KO        = $E3          ; Curb odd-col byte
+H_ROW_END   = $E4          ; End row (exclusive) for DRAW_HGR_ROWS
+H_TMP       = $E5          ; Scratch byte
+H_COL_L     = $E6          ; Clamped left col (0..39)
+H_COL_R     = $E7          ; Clamped right col (0..39)
+VIDEO_MODE  = $E8          ; 0=TEXT, 1=LORES, 2=HIRES, 3=TXT/LO, 4=TXT/HI, 5=LO/HI, 6=LH/HI (default 5=LO/HI)
+KA_EN       = $E9          ; 1=Keepalive ON for LT on ][ / ][+ / //e ('C' toggles)
+MODE_DIRTY  = $EA          ; 1=Rebuild buffers & HUD badge on live mode switch
+
+; --- Apple II Hardware Soft Switches & ROM ---
+KBD         = $C000
+CLR80STORE  = $C000        ; Write: disable 80STORE
+CLRRAMRD    = $C002        ; Write: read main 48K RAM
+CLRRAMWRT   = $C004        ; Write: write main 48K RAM
+CLRALTZP    = $C008        ; Write: use main zero page & stack
+CLR80COL    = $C00C        ; Write: disable 80-column display mode
+KBDSTRB     = $C010
+RDVBL       = $C019
+GS_NEWVIDEO = $C029        ; Apple IIgs: bit 7=0 standard Apple II video (disable SHR)
+SPKR        = $C030
+GS_SHADOW   = $C035        ; Apple IIgs: bit 0=0 Text P1 shadow, bit 5=0 ROM 03 Text/LoRes P2 shadow
+GS_CYAREG   = $C036        ; Apple IIgs: bit 7=1 2.8MHz Fast, bit 7=0 1.023MHz Normal
+TXTCLR      = $C050
+TXTSET      = $C051
+MIXSET      = $C053
+TXTPAGE1    = $C054
+TXTPAGE2    = $C055
+LORES       = $C056
+HIRES       = $C057
+DISVBL      = $C05A        ; Apple //c IOU: disable VBL interrupt latch
+ENVBL       = $C05B        ; Apple //c IOU: enable VBL interrupt latch
+SETAN3      = $C05F
+PB0         = $C061        ; Joystick Button 0 / Paddle 0 Button / Open-Apple (Gas)
+PB1         = $C062        ; Joystick Button 1 / Paddle 1 Button / Closed-Apple (Brake)
+PDL0        = $C064        ; Joystick X-Axis / Paddle 0 RC timer (bit 7 = 1 while counting)
+PTRIG       = $C070        ; Analog paddle/joystick trigger + Apple //c CLRVBL latch reset
+IOUDISON    = $C07E        ; Apple //c: IOUDIS ON
+IOUDISOFF   = $C07F        ; Apple //c: IOUDIS OFF
+HOME        = $FC58
+IDROUTINE   = $FE1F        ; Apple IIgs ID routine (CLC on IIgs; RTS leaving SEC on //e)
+
+; ============================================================================
+; 1. INITIALIZATION & NEW GAME
+; ============================================================================
+START:
+        CLD                ; Ensure binary arithmetic mode regardless of entry state
+        ; Clear $1400..$1BFF to $00 (safe since code is at $2000+) so Apple ][+ Rev 4
+        ; A12=1 floating-bus alias window never sees stray $5A/$7F sentinel bytes!
+        LDA #$00
+        TAX
+.CL14:  STA $1400,X
+        STA $1500,X
+        STA $1600,X
+        STA $1700,X
+        STA $1800,X
+        STA $1900,X
+        STA $1A00,X
+        STA $1B00,X
+        INX
+        BNE .CL14
+        LDA #$5D           ; Non-zero PRNG seed
+        STA RNG_SEED
+        LDA #$01
+        STA TITLE_FLG      ; Show centered "PRESS SPACE TO BEGIN" title banner on startup!
+        LDA #$00
+        STA JOY_MODE       ; Default Keyboard (auto-switches to Joy on PB0/PB1 or 'P'!)
+        STA MUTE_FLG       ; Default Sound ON ('M' toggles mute, persists across restarts!)
+        STA NO_FLICKER     ; Bit 0=0 (60Hz Hybrid; 'F' toggles), Bit 7=1 if real ][+/e floating bus!
+        STA GS_COPY        ; 0 unless ROM 01/00 Apple IIgs lacks HW Text/LoRes P2 shadowing
+        LDA #$05
+        STA VIDEO_MODE     ; Default mode 5 = LO/HI (press 1..6 or V to switch!)
+        LDA #$00
+        STA KA_EN          ; Default keepalive OFF for ][+ compatibility ('C' toggles ON!)
+        LDA #$00
+        STA MODE_DIRTY
+        ; Save original Page 1 screen holes ($0478..$07FF holes) once so EXIT_GAME restores them cleanly
+        JSR SAVE_P1_HOLES
+        ; Auto-detect machine VBL mode:
+        ;   0 = Apple ][ / ][+ ($FBB3 != $06, OR hardware-probed $C019 floating bus!) -> Floating Bus VBL ($C056)
+        ;   1 = Apple //e ($FBB3 == $06, $C019 not floating, $FBC0 != $00, $FE1F -> SEC) -> $C019 active-low
+        ;   2 = Apple //c / //c+ ($FBB3 == $06, $C019 not floating, $FBC0 == $00) -> $C05B ENVBL + $C019/$C070 latch
+        ;   3 = Apple IIgs ($FBB3 == $06, $C019 not floating, $FE1F -> CLC) -> $C019 active-high + $C035/Bank $E0 P2 sync
+        LDA #$00
+        STA IS_IIE
+        LDA $FBB3
+        CMP #$06
+        BNE .IS_IIP
+        ; Hardware probe on $C019 BEFORE trusting $FBB3==$06:
+        ; On an Apple ][+ with LC RAM, enhanced/custom ROM, or clone ROM where $FBB3==$06,
+        ; polling $C019 would trigger /C01X (wiping KBDSTRB!) AND return floating bus!
+        ; On real //e, //c, IIgs (and emulators), ($C019 & $7F) is constant across a frame;
+        ; on Apple ][+, ($C019 & $7F) scans video RAM ($20/$5A/$7F) -> >=4 transitions in ~26,000 cyc!
+        LDA TXTSET
+        LDA TXTPAGE1
+        LDA LORES
+        LDX #39
+        LDA #$A0
+.PRB_R0:STA $0400,X
+        DEX
+        BPL .PRB_R0
+        LDX #$07
+.PRB_SH:LDA #$5A
+        STA $0478,X
+        LDA #$7F
+        STA $07F8,X
+        DEX
+        BPL .PRB_SH
+        LDA RDVBL
+        AND #$7F
+        STA TMP_A
+        LDA #$00
+        STA TMP_CNT
+        LDX #$00
+        LDY #$06           ; ~26,112 cyc (> 1.5 NTSC / > 1.25 PAL frames; gcd(17,65)=1!)
+.PRB_LP:LDA RDVBL
+        AND #$7F
+        CMP TMP_A
+        BEQ .PRB_NX
+        STA TMP_A
+        INC TMP_CNT
+        LDA TMP_CNT
+        CMP #$04           ; >= 4 low-7-bit transitions in 25ms -> confirmed Apple ][+ floating bus!
+        BCS .IS_IIP
+.PRB_NX:DEX
+        BNE .PRB_LP
+        DEY
+        BNE .PRB_LP
+        ; Confirmed real //e, //c, or IIgs hardware!
+        LDA $FBC0
+        BNE .CHK_GS
+        LDA #$02           ; Apple //c / //c+
+        STA IS_IIE
+        JMP NEW_GAME
+.IS_IIP:LDA #$00           ; Apple ][ / ][+: HBL colorburst keepalive DISABLED (real Rev 4 ][+ floating bus
+        STA NO_FLICKER     ; timing doesn't match the //e model yet -> plain TXTSET Even frames, no garbage!)
+        JMP NEW_GAME
+.CHK_GS:SEC
+        JSR IDROUTINE      ; Clears carry on Apple IIgs; RTS leaves carry set on Apple //e
+        BCS .IS_E
+        LDA #$03           ; Apple IIgs! Save $C029/$C035/$C036 and enable Text/Lo-Res P2 display!
+        STA IS_IIE
+        LDA GS_NEWVIDEO
+        STA GS_OLD_NV
+        AND #$7F           ; Ensure standard Apple II video (disable Super Hi-Res)
+        STA GS_NEWVIDEO
+        LDA GS_SHADOW
+        STA GS_OLD_SH
+        AND #$DC           ; Clear bit 0 (Text P1), bit 1 (HGR1), & bit 5 (ROM 03 P2) shadow!
+        STA GS_SHADOW
+        LDA GS_CYAREG
+        STA GS_OLD_CY
+        ; Probe whether Bank $00/$0800 hardware-shadows into Bank $E0/$0800 (ROM 03 vs ROM 01/00):
+        ; (Uses 65816 long opcodes $8F/$AF ONLY after IDROUTINE confirms Apple IIgs 65816!)
+        LDA #$5A
+        DFB $8F,$00,$08,$E0 ; 65816: STA $E00800
+        LDA #$A5
+        STA $0800
+        DFB $AF,$00,$08,$E0 ; 65816: LDA $E00800
+        CMP #$A5
+        BEQ .GS_R03        ; Hardware Page 2 shadow active (ROM 03): zero copy overhead!
+        LDA #$01           ; ROM 01/00 (no HW P2 shadow): enable fast Bank $E0 sync!
+        STA GS_COPY
+        LDA GS_CYAREG
+        ORA #$80           ; Keep 2.8 MHz Fast so Bank $E0 P2 sync fits inside VBL!
+        STA GS_CYAREG
+        JMP NEW_GAME
+.GS_R03:LDA GS_CYAREG
+        AND #$7F           ; ROM 03: run at authentic 1.023 MHz Normal speed
+        STA GS_CYAREG
+        JMP NEW_GAME
+.IS_E:  LDA #$01           ; Apple //e
+        STA IS_IIE
+        ; Probe $C056 floating bus for $5A sentinel ($0478..$047F already holds $5A!):
+        ; Real Apple //e (and accurate emulators) see $5A -> HAS_FB=1 (HBL colorburst keepalive!).
+        ; Simple //e emulators without floating bus time out in ~17ms -> HAS_FB=0 cleanly!
+        LDX #$00
+        LDY #$08           ; 8*256*13? Use 15-cyc loop (gcd(15,65)=5, hits 8-cyc hole): 8*256*15 = 30,720 cyc (>1.8 frames!)
+.EFB_L: LDA LORES          ; 4 cyc
+        CMP #$5A           ; 2 cyc
+        BEQ .EFB_Y         ; 2/3 cyc
+        NOP                ; 2 cyc
+        DEX                ; 2 cyc
+        BNE .EFB_L         ; 3 cyc -> 15 cyc!
+        DEY
+        BNE .EFB_L
+        BEQ NEW_GAME       ; No floating bus -> leave HAS_FB=0
+.EFB_Y: LDA #$80           ; Real Apple //e floating bus verified -> set bit 7 (HBL colorburst keepalive!)
+        STA NO_FLICKER
+
+NEW_GAME:
+        CLD                ; Ensure binary arithmetic mode regardless of entry state
+        LDA IS_IIE
+        BEQ .NG_IIP
+        STA CLR80STORE     ; Apple //e, //c, IIgs: force standard 40-col Main RAM video
+        STA CLRRAMRD
+        STA CLRRAMWRT
+        STA CLRALTZP
+        STA CLR80COL
+        CMP #$02           ; Apple //c / //c+: enable latched VBL flag ($C05B) with IRQs masked!
+        BNE .NG_IIP
+        SEI
+        STA IOUDISON
+        STA ENVBL
+        STA IOUDISOFF
+        STA ENVBL
+        STA IOUDISON
+        LDA PTRIG          ; Clear any pending //c VBL latch
+.NG_IIP:LDA SETAN3
+        LDA TXTSET
+        LDA TXTPAGE1
+        LDA LORES
+        LDA MIXSET
+
+        ; Explicitly clear ALL 24 rows of Text Page 1 ($0400-$07FF -> $A0 spaces)
+        ; without relying on ROM HOME ($FC58) or $20-$23 text window bounds!
+        LDX #$00
+.CLR_P1:
+        LDA ROW_LO,X
+        STA SCR_PTR
+        LDA ROW_HI,X
+        STA SCR_PTR+1
+        LDA #$A0
+        LDY #39
+.CLR_1C:STA (SCR_PTR),Y
+        DEY
+        BPL .CLR_1C
+        INX
+        CPX #24
+        BNE .CLR_P1
+
+        ; Clear Page 2 rows 0..19 to $00 (Lo-Res black) and rows 20..23 to $A0 (HUD spaces)
+        LDX #$00
+.CLR_GR:
+        LDA ROW_LO,X
+        STA SCR_PTR
+        LDA ROW_HI,X
+        CLC
+        ADC #$04
+        STA SCR_PTR+1
+        LDA #$00
+        LDY #39
+.CLR_GC:STA (SCR_PTR),Y
+        DEY
+        BPL .CLR_GC
+        INX
+        CPX #20
+        BNE .CLR_GR
+
+.CLR_TX:
+        LDA ROW_LO,X
+        STA SCR_PTR
+        LDA ROW_HI,X
+        CLC
+        ADC #$04
+        STA SCR_PTR+1
+        LDA #$A0
+        LDY #39
+.CLR_TC:STA (SCR_PTR),Y
+        DEY
+        BPL .CLR_TC
+        INX
+        CPX #24
+        BNE .CLR_TX
+
+        ; Fill ALL 12 non-sentinel screen holes on Page 1 ($04F8..$077F) & Page 2 ($08F8..$0B7F) with $A0
+        ; (bit 7 = 1, same as normal spaces) so ONLY $0478/$0878 ($5A) and $07F8/$0BF8 ($7F) have bit 7 = 0!
+        LDX #$07
+.SH_LP: LDA #$A0
+        STA $04F8,X
+        STA $0578,X
+        STA $05F8,X
+        STA $0678,X
+        STA $06F8,X
+        STA $0778,X
+        STA $08F8,X
+        STA $0978,X
+        STA $09F8,X
+        STA $0A78,X
+        STA $0AF8,X
+        STA $0B78,X
+        ; Write Apple ][ / ][+ Floating Bus VBL sentinels into invisible screen holes!
+        ; $0478..$047F & $0878..$087F = $5A (scanned at V=0..7 and V=192..199 VBL start!)
+        ; $07F8..$07FF & $0BF8..$0BFF = $7F (scanned at V=56..63 and V=248..261 VBL end!)
+        LDA #$5A
+        STA $0478,X
+        STA $0878,X
+        LDA #$7F
+        STA $07F8,X
+        STA $0BF8,X
+        DEX
+        BPL .SH_LP
+        BIT KBDSTRB        ; Clear any stale boot/Monitor Return keystroke before Title Screen!
+
+        ; First-boot VBL sync diagnostic (before first WAIT_VBL!):
+        ; Displays centered message on solid Text P1; clears in <=16.7ms if VBL works,
+        ; or stays cleanly visible if VBL/floating bus is unsupported on this machine!
+        LDA TITLE_FLG
+        BEQ .VBL_OK
+        LDX #39
+.VBM_LP:LDA VBL_MSG0,X
+        STA $0528,X        ; Row 10 Text Page 1
+        LDA VBL_MSG1,X
+        STA $05A8,X        ; Row 11 Text Page 1
+        LDA VBL_MSG2,X
+        STA $0628,X        ; Row 12 Text Page 1
+        DEX
+        BPL .VBM_LP
+        JSR WAIT_VBL
+        LDA #$A0           ; VBL locked! Wipe diagnostic rows cleanly before drawing title/road
+        LDX #39
+.VBC_LP:STA $0528,X
+        STA $05A8,X
+        STA $0628,X
+        DEX
+        BPL .VBC_LP
+.VBL_OK:
+
+        ; Draw static Sky Gradient on Page 2 Rows 0..3 + Sun on BOTH pages
+        LDX #$00
+.SKY_LP:
+        LDA ROW_LO,X
+        STA SCR_PTR
+        LDA ROW_HI,X
+        CLC
+        ADC #$04
+        STA SCR_PTR+1
+        LDA SKY_CLR,X
+        LDY #39
+.SKY_C: STA (SCR_PTR),Y
+        DEY
+        BPL .SKY_C
+        INX
+        CPX #$04
+        BNE .SKY_LP
+
+        LDA #$99           ; Sunset Orange Sun on Lo-Res Page 2 Row 1 (low-flicker 50% luma)
+        STA $0880+31
+        STA $0880+32
+        LDA #$A8           ; '(' Sun on Text Page 1 Row 1
+        STA $0480+31
+        LDA #$A9           ; ')'
+        STA $0480+32
+
+        ; Force initial mountain draw on both pages
+        LDA #$FF
+        STA LAST_BG_LO
+        STA LAST_BG_TX
+
+        ; Write static HUD to BOTH Page 1 and Page 2 (zero flicker!)
+        LDX #$00
+.HUD_LP:
+        LDA HUD_L0,X
+        STA $0650,X
+        STA $0A50,X
+        LDA HUD_L1,X
+        STA $06D0,X
+        STA $0AD0,X
+        LDA HUD_L2,X
+        STA $0750,X
+        STA $0B50,X
+        LDA HUD_L3,X
+        STA $07D0,X
+        STA $0BD0,X
+        INX
+        CPX #40
+        BNE .HUD_LP
+
+        ; Reset race state
+        LDA #$00
+        STA TICK
+        STA SFX_REQ
+        STA QUIT_FLAG
+        STA SPEED
+        STA SPEED_ACC
+        STA ROAD_POS
+        STA SEG_DIST
+        STA SEG_IDX
+        STA ROAD_CURVE
+        STA PLAYER_X
+        STA STEER_VIS
+        STA BG_OFF
+        STA CRASH_TMR
+        STA BRAKE_TMR
+        STA STEER_TMR
+        STA OFFROAD_FLG
+        STA SCORE_LO
+        STA SCORE_MID
+        STA SCORE_HI
+        STA PHASE
+        STA KEY_LATCH
+        STA CRASH_SFX
+        STA CHK_SFX
+        STA CHK_MSG_TMR
+        STA CHK_BAN_LO
+        STA CHK_BAN_TX
+        LDA #$FF
+        STA CHK_ROW
+        STA OLD_CHK_ROW
+        LDA #17
+        STA OLD_FER_LO
+        STA OLD_FER_TX
+        LDA #64
+        STA PDL_VAL        ; Neutral center until first Phase 5 paddle sample
+        LDA #$01
+        STA FLICKER        ; First EOR #$01 -> 0 (Display Text P1 while Phase 0 draws Lo-Res P2!)
+        STA THROTTLE       ; Start rolling on gas immediately!
+        STA STAGE_BCD
+        LDA #$28           ; 28 seconds to first checkpoint (tight arcade tension!)
+        STA TIME_BCD
+        LDA #$08           ; ~8 physics ticks per second (60Hz / 8 phases)
+        STA SEC_TMR
+        LDA #$04           ; 4 track segments per checkpoint (~21s @ top speed!)
+        STA SEG_CHK
+
+        ; Initialize 2 traffic cars at staggered distances
+        LDA #$01
+        STA CAR_Z
+        LDA #$07
+        STA CAR_Z+1
+        LDA #$00
+        STA CAR_ZF
+        STA CAR_ZF+1
+        LDA #$FF           ; Left lane
+        STA CAR_LANE
+        LDA #$01           ; Right lane
+        STA CAR_LANE+1
+        LDA #$66           ; Medium Blue rival car (50% luma)
+        STA CAR_CLR
+        LDA #$99           ; Sunset Orange rival car (50% luma)
+        STA CAR_CLR+1
+
+        ; Full initial render of ALL pages before entering 60Hz VBL loop
+        JSR COMPUTE_ROAD
+        JSR INIT_LORES_FULL
+        JSR SAVE_OLD_GEOM
+        JSR INIT_HGR1_FULL
+        JSR DRAW_TEXT_FULL
+        JSR DRAW_MODE_BADGE
+        JSR DRAW_HUD_STATS
+        JSR GS_COPY_ALL
+
+        ; On startup (TITLE_FLG != 0), show hybrid "PRESS SPACE TO BEGIN" banner over highway!
+        LDA TITLE_FLG
+        BEQ MAIN_LOOP
+        JSR TITLE_SCREEN
+        LDA QUIT_FLAG
+        BEQ .NG_CLR_TT
+        JMP EXIT_GAME
+.NG_CLR_TT:
+        LDA #$00
+        STA TITLE_FLG
+        ; Erase Text Page 1 Rows 8..13 behind title banner, then restore full highway on BOTH pages!
+        LDX #$00
+.CTT_R: LDA ROW_LO+8,X
+        STA SCR_PTR
+        LDA ROW_HI+8,X
+        STA SCR_PTR+1
+        LDA #$A0
+        LDY #39
+.CTT_C: STA (SCR_PTR),Y
+        DEY
+        BPL .CTT_C
+        INX
+        CPX #$06
+        BNE .CTT_R
+        JSR INIT_LORES_FULL
+        JSR INIT_HGR1_FULL
+        JSR DRAW_TEXT_FULL
+        JSR DRAW_MODE_BADGE
+        JSR DRAW_HUD_STATS
+        JSR GS_COPY_ALL
+        LDA #$01           ; Reset FLICKER=1 so first MAIN_LOOP EOR -> 0
+        STA FLICKER
+        LDA PTRIG          ; Clear Apple //c VBL latch after full-page redraw so Frame 0 locks cleanly!
+
+; ============================================================================
+; 2. MAIN 60HZ VBL-LOCKED 8-PHASE HYBRID LOOP (EVERY frame < 4,200 cycles MAX!)
+; ============================================================================
+MAIN_LOOP:
+        JSR WAIT_VBL       ; Lock to start of VBL!
+
+.ML_FLIP:
+        ; 6-Mode Video Switch (0=TEXT, 1=LORES, 2=HIRES, 3=TXT/LO, 4=TXT/HI, 5=LO/HI)
+        LDA FLICKER
+        EOR #$01
+        STA FLICKER
+        LDA VIDEO_MODE
+        BEQ .SW_T          ; 0 = TEXT (Pure Text P1)
+        CMP #$01
+        BEQ .SW_L          ; 1 = LORES (Pure Lo-Res P2)
+        CMP #$02
+        BEQ .SW_H          ; 2 = HIRES (Pure HGR1)
+        CMP #$03
+        BEQ .SW_LT         ; 3 = TXT/LO (Lo-Res P2 <-> Text P1)
+        CMP #$04
+        BEQ .SW_TH         ; 4 = TXT/HI (Text P1 <-> HGR1)
+        ; 5 = LO/HI (Lo-Res P2 <-> HGR1)
+        LDA FLICKER
+        BNE .SW_L
+.SW_H:  LDA TXTPAGE1
+        LDA HIRES
+        LDA MIXSET
+        LDA TXTCLR
+        JMP .DO_PHASE
+.SW_TH: LDA FLICKER
+        BNE .SW_H
+        LDA TXTPAGE1
+        LDA LORES
+        LDA MIXSET
+        JMP .SW_TS         ; TXT/HI even frame: always clean TXTSET (HGR1 draw > VBL!)
+.SW_LT: LDA FLICKER
+        BNE .SW_L
+.SW_T:  LDA TXTPAGE1
+        LDA LORES
+        LDA MIXSET
+        LDA VIDEO_MODE
+        BEQ .SW_TS         ; Pure Text-only: always plain TXTSET (zero color fringe!)
+        LDA KA_EN
+        BEQ .SW_TS
+        LDA IS_IIE
+        BEQ .SW_TC         ; ][ / ][+: floating bus always present
+        CMP #$02
+        BCS .SW_TS
+        LDA NO_FLICKER     ; //e: require Bit 7 (HAS_FB)=1 and Bit 0 (Solid)=0
+        CMP #$80
+        BNE .SW_TS
+.SW_TC: LDA TXTCLR         ; TXT/LO with keepalive ON (][ / ][+ / //e with FB): burst ON during VBL!
+        JMP .DO_PHASE
+.SW_TS: LDA TXTSET
+        JMP .DO_PHASE
+.SW_L:  LDA TXTPAGE2
+        LDA LORES
+        LDA MIXSET
+        LDA TXTCLR
+        ; Early LH/HI (mode 6) split right after WAIT_VBL (exact V=192 -> ZERO missed-V=0 frames!):
+        ;   - //c (IS_IIE==2): 181 lines + PAD=11 from V=192 latch -> V=112
+        ;   - //e (IS_IIE==1, HAS_FB=1): RDVBL 0->1 -> 111 lines + PAD=10 -> V=112
+        LDA VIDEO_MODE
+        CMP #$06
+        BNE .DO_PHASE
+        LDA MODE_DIRTY
+        BNE .DO_PHASE
+        LDA IS_IIE
+        CMP #$02
+        BEQ .SL_EC
+        CMP #$01
+        BNE .DO_PHASE
+        LDA NO_FLICKER
+        BPL .DO_PHASE
+        JSR SPLIT_LO_TO_HI
+        JMP .DO_PHASE
+.SL_EC: JSR SPLIT_IIC_EARLY
+
+.DO_PHASE:
+        INC TICK
+        JSR NEXT_RNG
+        JSR READ_INPUT     ; 60Hz responsive steering, gas & braking!
+        LDA QUIT_FLAG
+        BEQ .PH_DISPATCH
+        JMP EXIT_GAME
+
+.PH_DISPATCH:
+        LDA PHASE
+        INC PHASE
+        AND #$07
+        LSR A              ; Split even/odd immediately (saves 12-16 cyc on Phases 4, 5, 6, 7!)
+        BCS .PH_ODD
+        BEQ .PH0
+        CMP #$01
+        BNE .D_P2N
+        JMP .PH2
+.D_P2N: CMP #$02
+        BNE .D_P6
+        JMP .PH4
+.D_P6:  JMP .PH6
+.PH_ODD:BEQ .PH1
+        CMP #$01
+        BNE .D_P3N
+        JMP .PH3
+.D_P3N: CMP #$02
+        BNE .D_P7
+        JMP .PH5
+.D_P7:  JMP .PH7
+
+        ; --- PHASE 0 (Even, Show Text P1): Apply Input + Physics + Road + Mtns + Row 0 ---
+.PH0:   JSR APPLY_INPUT
+        JSR UPDATE_PHYSICS
+        LDA TIME_BCD
+        BNE .PH0_OK
+        JMP GAME_OVER
+.PH0_OK:JSR COMPUTE_ROAD
+        LDA VIDEO_MODE
+        CMP #$04
+        BNE .P0_LO
+        LDA MODE_DIRTY
+        BNE .PH0_DN
+        JSR DRAW_HGR_MTNS
+        LDX #$00
+        LDA #$04
+        JSR DRAW_HGR_ROWS
+        JMP .PH0_DN
+.P0_LO: JSR DRAW_LORES_MTNS
+        LDX #$00
+        LDA #$01
+        JSR DRAW_LORES_ROWS
+        LDA GS_COPY
+        BEQ .PH0_DN
+        JSR GS_COPY_HI
+.PH0_DN:JMP .EVEN_DONE
+
+        ; --- PHASE 1 (Odd): Active Mode Mtns + Rows 0..3 + HUD + Audio ---
+.PH1:   LDA MODE_DIRTY
+        BEQ .P1_GO
+        JSR SYNC_MODE_CHANGE
+.P1_GO: LDA VIDEO_MODE
+        CMP #$01
+        BEQ .P1_HD
+        CMP #$00
+        BEQ .P1_TX
+        CMP #$03
+        BEQ .P1_TX
+        CMP #$04
+        BEQ .P1_TX
+        JSR DRAW_HGR_MTNS
+        LDX #$00
+        LDA #$04
+        JSR DRAW_HGR_ROWS
+        JMP .P1_HD
+.P1_TX: JSR DRAW_TEXT_MTNS
+        LDX #$00
+        LDA #$04
+        JSR DRAW_TEXT_ROWS
+.P1_HD: JSR DRAW_HUD_STATS
+        JSR PLAY_AUDIO
+        JMP .ODD_DONE
+
+        ; --- PHASE 2 (Even): Sky Banner Lo-Res + Offload Old Chk + Rows 1..6 (or HGR in TXT/HI) ---
+.PH2:   LDA VIDEO_MODE
+        CMP #$04
+        BNE .P2_LO
+        LDA MODE_DIRTY
+        BNE .P2_DN
+        JSR SYNC_CHK_BAN_HGR
+        LDX #$04
+        LDA #10
+        JSR DRAW_HGR_ROWS
+.P2_DN: JMP .EVEN_DONE
+.P2_LO: JSR SYNC_CHK_BAN_LO
+        JSR ERASE_OLD_CHK_HI
+        LDX #$01
+        LDA #$07
+        JSR DRAW_LORES_ROWS
+        JMP .EVEN_DONE
+
+        ; --- PHASE 3 (Odd): Active Mode Sky Banner + Rows 4..9 + Audio ---
+.PH3:   LDA MODE_DIRTY
+        BNE .P3_AU
+        LDA VIDEO_MODE
+        CMP #$01
+        BEQ .P3_AU
+        CMP #$00
+        BEQ .P3_TX
+        CMP #$03
+        BEQ .P3_TX
+        CMP #$04
+        BEQ .P3_TX
+        JSR SYNC_CHK_BAN_HGR
+        LDX #$04
+        LDA #10
+        JSR DRAW_HGR_ROWS
+        JMP .P3_AU
+.P3_TX: JSR SYNC_CHK_BAN_TX
+        LDX #$04
+        LDA #10
+        JSR DRAW_TEXT_ROWS
+.P3_AU: JSR PLAY_AUDIO
+        JMP .ODD_DONE
+
+        ; --- PHASE 4 (Even): Lo-Res Rows 7..13 (or HGR 10..13 in TXT/HI) ---
+.PH4:   LDA VIDEO_MODE
+        CMP #$04
+        BNE .P4_LO
+        LDA MODE_DIRTY
+        BNE .P4_DN
+        LDX #10
+        LDA #14
+        JSR DRAW_HGR_ROWS
+.P4_DN: JMP .EVEN_DONE
+.P4_LO: LDX #$07
+        LDA #14
+        JSR DRAW_LORES_ROWS
+        JMP .EVEN_DONE
+
+        ; --- PHASE 5 (Odd): Active Mode Rows 10..13 + VSync-Safe Paddle X! ---
+.PH5:   LDA MODE_DIRTY
+        BNE .P5_PD
+        LDA VIDEO_MODE
+        CMP #$01
+        BEQ .P5_PD
+        CMP #$00
+        BEQ .P5_TX
+        CMP #$03
+        BEQ .P5_TX
+        CMP #$04
+        BEQ .P5_TX
+        LDX #10
+        LDA #14
+        JSR DRAW_HGR_ROWS
+        JMP .P5_PD
+.P5_TX: LDX #10
+        LDA #14
+        JSR DRAW_TEXT_ROWS
+.P5_PD: JSR READ_PADDLE_X
+        JMP .ODD_DONE
+
+        ; --- PHASE 6 (Even): Lo-Res Overlays (or HGR Overlays in TXT/HI) ---
+.PH6:   LDA VIDEO_MODE
+        CMP #$04
+        BNE .P6_LO
+        LDA MODE_DIRTY
+        BNE .PH6_DN
+        JSR DRAW_HGR_OVERLAYS
+        JMP .PH6_DN
+.P6_LO: JSR DRAW_LORES_OVERLAYS
+        LDA GS_COPY
+        BEQ .PH6_DN
+        JSR GS_COPY_LO
+.PH6_DN:
+.EVEN_DONE:
+        ; Never run keepalive on a mode-switch frame (HIRES may still be active!) or odd frame!
+        LDA MODE_DIRTY
+        BNE .ED_N
+        LDA FLICKER
+        BNE .ED_N
+        ; Run HBL colorburst keepalive ONLY in TXT/LO (3) when KA_EN=1 on ][, ][+, //e!
+        ; (TXT/HI even-phase HGR1 rendering exceeds the 4,550-cycle VBL budget.)
+        LDA VIDEO_MODE
+        CMP #$03
+        BNE .ED_N
+        LDA KA_EN
+        BEQ .ED_N
+        LDA IS_IIE
+        BEQ .ED_IIP        ; ][ / ][+: floating bus always present
+        CMP #$02
+        BCS .ED_N
+        LDA NO_FLICKER     ; //e: require Bit 7 (HAS_FB)=1 and Bit 0 (Solid)=0
+        CMP #$80
+        BNE .ED_N
+        BEQ .ED_KA
+.ED_IIP:LDA NO_FLICKER     ; ][ / ][+: skip keepalive when Bit 0 ('F' Solid)=1
+        LSR A
+        BCS .ED_N
+.ED_KA: JSR KEEPALIVE_COLORBURST
+        LDA IS_IIE
+        BNE .ED_N
+.ED_VBL:LDA LORES
+        BMI .ED_VBL
+        CMP #$5A
+        BNE .ED_VBL
+        JMP .ML_FLIP
+.ED_N:  JMP MAIN_LOOP
+
+        ; --- PHASE 7 (Odd): Active Mode Overlays + Save ---
+.PH7:   LDA MODE_DIRTY
+        BNE .P7_SV
+        LDA VIDEO_MODE
+        CMP #$01
+        BEQ .P7_SV
+        CMP #$00
+        BEQ .P7_TX
+        CMP #$03
+        BEQ .P7_TX
+        CMP #$04
+        BEQ .P7_TX
+        JSR DRAW_HGR_OVERLAYS
+        JMP .P7_SV
+.P7_TX: JSR ERASE_TEXT_OVERLAYS
+        JSR DRAW_TEXT_OVERLAYS
+.P7_SV: JSR SAVE_OLD_GEOM
+.ODD_DONE:
+        ; Mode 6 (LH/HI): on odd (Lo-Res P2) frame, flip to solid HGR1 at row 14 (V=112)!
+        LDA VIDEO_MODE
+        CMP #$06
+        BNE .OD_N
+        LDA MODE_DIRTY
+        BNE .OD_N
+        LDA FLICKER
+        BEQ .OD_N
+        LDA IS_IIE
+        BEQ .OD_GO         ; ][ / ][+: uses verified MIXSET/$5A lock!
+        CMP #$03
+        BNE .OD_N          ; //e & //c already ran early zero-miss split right after .SW_L!
+.OD_GO: JSR SPLIT_LO_TO_HI
+.OD_N:  JMP MAIN_LOOP
+
+; --- Time Up / Hybrid Centered Game Over Overlay (Rows 8..14, Cols 8..31) ---
+GAME_OVER:
+        JSR DRAW_HUD_STATS
+        LDX #$00
+.GO_LP:
+        LDA HUD_TIMEUP,X
+        STA $0750,X
+        STA $0B50,X
+        INX
+        CPX #40
+        BNE .GO_LP
+
+        ; Draw centered hybrid GAME OVER plaque over frozen highway!
+        ; 1. Lo-Res Page 2 box (Rows 8..14, cols 8..31): Ultra-low-contrast Medium Blue ($66) / Dark Gray ($55)
+        LDX #$00
+.GOB_R: LDA ROW_LO+8,X
+        STA SCR_PTR
+        LDA ROW_HI+8,X
+        CLC
+        ADC #$04
+        STA SCR_PTR+1
+        ; Pick interior fill color: row 0 & 6 = Blue/Gray border, row 1 = Medium Blue, rows 2..5 = Dark Gray
+        CPX #$00
+        BEQ .GOB_TB
+        CPX #$06
+        BEQ .GOB_TB
+        CPX #$01
+        BEQ .GOB_HD
+        LDA #$55           ; Dark Gray mid-tone interior (~45% luma: minimal 60Hz contrast swing!)
+        JMP .GOB_IN
+.GOB_HD:LDA #$66           ; Medium Blue mid-tone header (~50% luma: cuts GAME OVER letter ghosting!)
+.GOB_IN:LDY #30
+.GOB_IL:STA (SCR_PTR),Y
+        DEY
+        CPY #$08
+        BNE .GOB_IL
+        LDA #$66           ; Soft Medium Blue vertical side bars at cols 8 & 31
+        STA (SCR_PTR),Y
+        LDY #31
+        STA (SCR_PTR),Y
+        JMP .GOB_NX
+.GOB_TB:LDY #31
+.GOB_TL:TYA
+        AND #$01
+        BNE .GOB_TY
+        LDA #$66           ; Soft alternating Medium Blue / Dark Gray border (no harsh Yellow/Red!)
+        JMP .GOB_TS
+.GOB_TY:LDA #$55
+.GOB_TS:STA (SCR_PTR),Y
+        DEY
+        CPY #$07
+        BNE .GOB_TL
+.GOB_NX:INX
+        CPX #$07
+        BNE .GOB_R
+
+        ; 2. Text Page 1 box (Rows 8..14, cols 8..31): Crisp ASCII border, GAME OVER, SCORE, STAGE!
+        LDX #$00
+.GOT_R: LDA ROW_LO+8,X
+        STA SCR_PTR
+        LDA ROW_HI+8,X
+        STA SCR_PTR+1
+        LDA GO_STR_LO,X
+        STA TMP_A
+        LDA GO_STR_HI,X
+        STA TMP_B
+        STX TMP_CNT
+        LDY #$00
+.GOT_C: LDA (TMP_A),Y
+        STA TMP_COL
+        TYA
+        CLC
+        ADC #$08           ; Left edge col = 8
+        TAX
+        LDA TMP_COL
+        STA TMP_X          ; Store at (SCR_PTR) + col 8+Y
+        TYA
+        PHA
+        TXA
+        TAY
+        LDA TMP_X
+        STA (SCR_PTR),Y
+        PLA
+        TAY
+        INY
+        CPY #24
+        BNE .GOT_C
+        LDX TMP_CNT
+        INX
+        CPX #$07
+        BNE .GOT_R
+
+        ; 3. Patch live 6-digit BCD SCORE onto Text Page 1 Row 11 ($05A8 + 20..25)
+        LDX #20
+        LDA SCORE_HI
+        JSR PUT_GO_BCD2
+        LDA SCORE_MID
+        JSR PUT_GO_BCD2
+        LDA SCORE_LO
+        JSR PUT_GO_BCD2
+
+        ; 4. Patch live 2-digit BCD STAGE onto Text Page 1 Row 12 ($0628 + 20..21)
+        LDA STAGE_BCD
+        PHA
+        LSR A
+        LSR A
+        LSR A
+        LSR A
+        ORA #$B0
+        STA $0628+20
+        PLA
+        AND #$0F
+        ORA #$B0
+        STA $0628+21
+
+        ; Render crisp 5x7 Hi-Res font Game Over plaque straight from Text Page 1 onto HGR1!
+        JSR H_DRAW_GO_PLAQUE
+        ; Trigger dramatic multi-frame Game Over crash/fadeout sound!
+        JSR GS_COPY_ALL
+        LDA #$06
+        STA CRASH_SFX
+        LDA #$00
+        STA GO_BTN_REL     ; Wait for PB0 release before allowing button restart!
+        STA IDLE_CNT       ; Reset 3.0s LCD-safe idle screensaver timer
+        STA PB0_HOLD       ; Reset Alt+Tab / PB0 hold debounce counter
+
+; Pure Unbroken 60Hz Hybrid Game Over Loop + 3.0s LCD-Safe Solid-Text Screensaver!
+.GO_WAIT:
+        JSR WAIT_VBL
+        LDA NO_FLICKER     ; Solid mode ('F', bit 0): keep Game Over plaque solid non-flickering Text P1!
+        LSR A
+        BCS .GO_SOLID
+        LDA IDLE_CNT
+        CMP #180           ; >= 180 VBLs (3.0s) idle -> lock to solid non-flickering Text P1!
+        BCS .GO_SOLID
+        INC IDLE_CNT
+        LDA FLICKER
+        EOR #$01
+        STA FLICKER
+        BNE .GO_LO
+.GO_SOLID:
+        LDA HIRES
+        LDA TXTCLR
+        LDA MIXSET
+        LDA TXTPAGE1
+        JMP .GO_KEY
+.GO_LO:
+        LDA LORES
+        LDA TXTCLR
+        LDA TXTPAGE2
+        ; Play remaining Game Over sound bursts safely inside Lo-Res VBL (unless muted)!
+        LDA MUTE_FLG
+        BNE .GO_KEY
+        LDA CRASH_SFX
+        BEQ .GO_KEY
+        LDA GS_COPY
+        BEQ .GO_SN0
+        LDA GS_CYAREG
+        AND #$7F
+        STA GS_CYAREG
+        JSR PLAY_CRASH_BURST
+        LDA GS_CYAREG
+        ORA #$80
+        STA GS_CYAREG
+        JMP .GO_KEY
+.GO_SN0:JSR PLAY_CRASH_BURST
+.GO_KEY:
+        ; Check Keyboard first (any key resets PB0 hold so Alt+Tab never accidentally restarts!)
+        LDA KBD
+        BPL .GO_BTN
+        BIT KBDSTRB
+        LDX #$00
+        STX PB0_HOLD
+        JSR UPCASE_KEY
+        CMP #$A0           ; Space -> Play Again
+        BNE .GO_RET
+        JMP NEW_GAME
+.GO_RET:
+        CMP #$8D           ; Return -> Play Again
+        BNE .GO_F
+        JMP NEW_GAME
+.GO_F:  CMP #$C6           ; 'F' -> toggle 60Hz Hybrid / Solid Lo-Res mode
+        BNE .GO_Q
+        LDA NO_FLICKER
+        EOR #$01
+        STA NO_FLICKER
+        JMP .GO_WAIT
+.GO_Q:
+        CMP #$D1           ; Q -> Quit
+        BEQ EXIT_GAME
+        JMP .GO_WAIT
+.GO_BTN:
+        ; Only allow Joystick/Paddle Button 0 to restart when explicitly in JOY_MODE ('P')!
+        LDA JOY_MODE
+        BEQ .GO_W2
+        LDA PB0
+        BMI .GO_BP
+        LDA #$01
+        STA GO_BTN_REL
+        LDA #$00
+        STA PB0_HOLD
+        JMP .GO_WAIT
+.GO_BP: LDA GO_BTN_REL
+        BEQ .GO_W2
+        INC PB0_HOLD
+        LDA PB0_HOLD
+        CMP #30            ; 30 VBLs (0.50s) continuous hold ignores emulator Alt+Tab (Open-Apple)!
+        BCC .GO_W2
+        JMP NEW_GAME
+.GO_W2: JMP .GO_WAIT
+
+EXIT_GAME:
+        LDA IS_IIE
+        CMP #$02           ; Apple //c: cleanly disable VBL interrupt latch and re-enable IRQs!
+        BNE .EG_GS
+        STA IOUDISON
+        STA DISVBL
+        STA IOUDISOFF
+        STA DISVBL
+        STA IOUDISON
+        LDA PTRIG
+        CLI
+        JMP .EG_OK
+.EG_GS: CMP #$03           ; Apple IIgs: restore original $C029/$C035/$C036 registers cleanly!
+        BNE .EG_OK
+        LDA GS_OLD_SH
+        STA GS_SHADOW
+        LDA GS_OLD_CY
+        STA GS_CYAREG
+        LDA GS_OLD_NV
+        STA GS_NEWVIDEO
+.EG_OK: CLD
+        CLI                ; Ensure IRQs enabled cleanly
+        LDX #$FF           ; Reset stack cleanly (avoids stale Monitor 1000G / bootloader stack!)
+        TXS
+        BIT $C082          ; Ensure Motherboard ROM ($D000-$FFFF) is active for $E000 BASIC!
+        LDA LORES
+        LDA TXTSET
+        LDA TXTPAGE1
+        JSR $FB2F          ; INIT: standard 40-col text screen & window ($20-$23 = 0,40,0,24)
+        JSR $FE84          ; SETNORM: normal text mode
+        JSR $FE89          ; SETKBD: standard keyboard input ($38-$39 = $FD1B)
+        JSR $FE93          ; SETVID: standard 40-col screen output ($36-$37 = $FDF0)
+        JSR HOME           ; Clear screen & home cursor
+        JSR RESTORE_P1_HOLES ; Restore all original Page 1 screen holes cleanly
+        LDA #$FF           ; Restore Apple II slot ROM screen hole $07F8 cleanly after HOME
+        STA $07F8
+        BIT KBDSTRB        ; Clear any leftover 'Q' keystroke
+        JMP $E000          ; Universal BASIC cold start (] Applesoft on ][+/e/c/gs, > Integer on ][!)
+
+; --- Startup Hybrid Title Banner (Rows 8..13, Cols 8..31; Pure Unbroken 60Hz!) ---
+; Displays "OUTRUN 60HZ / PRESS SPACE TO BEGIN / OR JOY BUTTON 0" over the live
+; Coconut Beach highway; Space/Return/PB0 starts the race, M/P toggle HUD live, Q quits!
+TITLE_SCREEN:
+        ; 1. Lo-Res Page 2 box (Rows 8..13, cols 8..31): Ultra-low-contrast Medium Blue ($66) / Dark Gray ($55)
+        LDX #$00
+.TTB_R: LDA ROW_LO+8,X
+        STA SCR_PTR
+        LDA ROW_HI+8,X
+        CLC
+        ADC #$04
+        STA SCR_PTR+1
+        CPX #$00
+        BEQ .TTB_TB
+        CPX #$05
+        BEQ .TTB_TB
+        CPX #$01
+        BEQ .TTB_HD
+        LDA #$55           ; Dark Gray mid-tone interior (~45% luma)
+        JMP .TTB_IN
+.TTB_HD:LDA #$66           ; Medium Blue mid-tone header (~50% luma) behind "OUTRUN 60HZ"
+.TTB_IN:LDY #30
+.TTB_IL:STA (SCR_PTR),Y
+        DEY
+        CPY #$08
+        BNE .TTB_IL
+        LDA #$66           ; Soft Medium Blue side bars at cols 8 & 31
+        STA (SCR_PTR),Y
+        LDY #31
+        STA (SCR_PTR),Y
+        JMP .TTB_NX
+.TTB_TB:LDY #31
+.TTB_TL:TYA
+        AND #$01
+        BNE .TTB_TY
+        LDA #$66           ; Soft alternating Medium Blue / Dark Gray border
+        JMP .TTB_TS
+.TTB_TY:LDA #$55
+.TTB_TS:STA (SCR_PTR),Y
+        DEY
+        CPY #$07
+        BNE .TTB_TL
+.TTB_NX:INX
+        CPX #$06
+        BNE .TTB_R
+
+        ; 2. Text Page 1 box (Rows 8..13, cols 8..31)
+        LDX #$00
+.TTT_R: LDA ROW_LO+8,X
+        STA SCR_PTR
+        LDA ROW_HI+8,X
+        STA SCR_PTR+1
+        LDA TT_STR_LO,X
+        STA TMP_A
+        LDA TT_STR_HI,X
+        STA TMP_B
+        STX TMP_CNT
+        LDY #$00
+.TTT_C: LDA (TMP_A),Y
+        STA TMP_X
+        TYA
+        PHA
+        CLC
+        ADC #$08
+        TAY
+        LDA TMP_X
+        STA (SCR_PTR),Y
+        PLA
+        TAY
+        INY
+        CPY #24
+        BNE .TTT_C
+        LDX TMP_CNT
+        INX
+        CPX #$06
+        BNE .TTT_R
+
+        ; Render crisp 5x7 Hi-Res font Title plaque straight from Text Page 1 onto HGR1!
+        JSR H_DRAW_TT_PLAQUE
+        ; 3. Pure unbroken 60Hz VBL loop + 3.0s LCD-safe solid-HiRes idle screensaver!
+        JSR GS_COPY_ALL
+        LDA #$00
+        STA IDLE_CNT
+        STA PB0_HOLD
+.TT_WAIT:
+        JSR WAIT_VBL
+        LDA NO_FLICKER     ; Solid mode ('F', bit 0): keep Title plaque solid non-flickering Text P1!
+        LSR A
+        BCS .TT_SOLID
+        LDA IDLE_CNT
+        CMP #180           ; >= 180 VBLs (3.0s) idle -> lock to solid non-flickering Text P1!
+        BCS .TT_SOLID
+        INC IDLE_CNT
+        LDA FLICKER
+        EOR #$01
+        STA FLICKER
+        BNE .TT_LO
+.TT_SOLID:
+        LDA HIRES
+        LDA TXTCLR
+        LDA MIXSET
+        LDA TXTPAGE1
+        JMP .TT_IN
+.TT_LO:
+        LDA LORES
+        LDA TXTCLR
+        LDA TXTPAGE2
+.TT_IN:
+        ; Check Keyboard FIRST (any key like Tab cancels PB0_HOLD so Alt+Tab never starts!)
+        LDA KBD
+        BPL .TT_PB0
+        BIT KBDSTRB
+        LDX #$00
+        STX PB0_HOLD
+        JSR UPCASE_KEY
+        CMP #$A0           ; Space -> Begin Race!
+        BEQ .TT_GO
+        CMP #$8D           ; Return -> Begin Race!
+        BEQ .TT_GO
+        CMP #$D1           ; 'Q' -> Quit
+        BNE .TT_M
+        LDA #$01
+        STA QUIT_FLAG
+        RTS
+.TT_M:  CMP #$CD           ; 'M' -> toggle Sound ON/OFF live on title screen!
+        BNE .TT_P
+        LDA MUTE_FLG
+        EOR #$01
+        STA MUTE_FLG
+        JSR DRAW_HUD_STATS
+        JSR GS_COPY_ALL
+        JMP .TT_WAIT
+.TT_P:  CMP #$D0           ; 'P' -> toggle KEY/JOY live on title screen!
+        BNE .TT_F
+        LDA JOY_MODE
+        EOR #$01
+        STA JOY_MODE
+        JSR DRAW_HUD_STATS
+        JSR GS_COPY_ALL
+        JMP .TT_WAIT
+.TT_F:  CMP #$C6           ; 'F' -> toggle 60Hz Hybrid / Zero-Flicker Solid Lo-Res!
+        BNE .TT_W2
+        LDA NO_FLICKER
+        EOR #$01
+        STA NO_FLICKER
+        JMP .TT_WAIT
+.TT_PB0:
+        ; Only allow Joystick/Paddle Button 0 to start when explicitly in JOY_MODE ('P')!
+        LDA JOY_MODE
+        BEQ .TT_W2
+        LDA PB0
+        BMI .TT_PH
+        LDA #$00
+        STA PB0_HOLD
+        JMP .TT_WAIT
+.TT_PH: INC PB0_HOLD
+        LDA PB0_HOLD
+        CMP #30            ; 30 VBLs = 0.50s continuous hold!
+        BCC .TT_W2
+        LDA #$01
+        STA JOY_MODE
+.TT_GO: RTS
+.TT_W2: JMP .TT_WAIT
+
+PUT_GO_BCD2:
+        PHA
+        LSR A
+        LSR A
+        LSR A
+        LSR A
+        ORA #$B0
+        STA $05A8,X        ; Row 11 Page 1 ($05A8)
+        INX
+        PLA
+        AND #$0F
+        ORA #$B0
+        STA $05A8,X
+        INX
+        RTS
+
+; ============================================================================
+; 3. 4-MODE VBL SYNC (//e, //c, IIgs Hardware + ][/+ Floating Bus!), PRNG & INPUT
+; ============================================================================
+WAIT_VBL:
+        LDA IS_IIE
+        BEQ WAIT_VBL_IIP   ; 0 = Apple ][ / ][+ (Floating Bus)
+        CMP #$02
+        BEQ WAIT_VBL_IIC   ; 2 = Apple //c / //c+ (Latched $C019 + $C070 clear)
+        BCS WAIT_VBL_IIGS  ; 3 = Apple IIgs ($C019 bit 7 == 1 during VBL)
+        ; --- 1 = Apple //e: Hardware $C019 RDVBL (bit 7 == 0 during VBL) ---
+.W1:    LDA RDVBL
+        BPL .W1
+.W2:    LDA RDVBL
+        BMI .W2
+        RTS
+
+        ; --- 2 = Apple //c / //c+: Latched VBL interrupt flag ($C019 bit 7 -> 1) ---
+WAIT_VBL_IIC:
+.IIC_W: LDA RDVBL
+        BPL .IIC_W
+        LDA PTRIG          ; $C070 (CLRVBL) resets //c VBL latch to 0 for next frame
+        RTS
+
+        ; --- 3 = Apple IIgs: Inverted hardware $C019 RDVBL (bit 7 == 1 during VBL) ---
+WAIT_VBL_IIGS:
+.GS1:   LDA RDVBL
+        BMI .GS1
+.GS2:   LDA RDVBL
+        BPL .GS2
+        RTS
+
+; --- Apple ][ / ][+: Cycle-Accurate Floating Bus VBL via invisible screen holes! ---
+; Uses LDA LORES ($C056: pure floating bus read, zero side effects since LORES stays on).
+; $7F in $07F8/$0BF8 appears at V=56..63 and V=248..261.
+; $5A in $0478/$0878 appears at V=192..199 (VBL start!) and V=0..7 (top of screen).
+; Waiting for $7F -> $5A with a 17-cycle loop (gcd(17,65)=1, hits every 8-cyc hole):
+;   - V=248..261 -> V=0..7 is <= 910 cycles (Y == 0 -> loop & retry!)
+;   - V=56..63   -> V=192..199 is >= 8,385 cycles (Y >= 1 -> EXACT START OF VBL!)
+WAIT_VBL_IIP:
+.FB_GO:
+        ; 1) Wait for $7F sentinel (9-cycle loop; gcd(9,65)=1) via MIXSET (no HIRES/LORES side effect!)
+.FB_7F: LDA MIXSET         ; 4 cyc
+        CMP #$7F           ; 2 cyc
+        BNE .FB_7F         ; 3 cyc
+        ; 2) Count 17-cycle loops until $5A sentinel (gcd(17,65)=1, shifts -3 cyc/line!)
+        LDX #$00
+        LDY #$00
+.FB_5A: LDA MIXSET         ; 4 cyc
+        CMP #$5A           ; 2 cyc
+        BEQ .FB_HIT        ; 2 cyc (not taken)
+        INX                ; 2 cyc
+        NOP                ; 2 cyc
+        NOP                ; 2 cyc
+        BNE .FB_5A         ; 3 cyc -> exact 17 cycles! (wraps every 4,352 cyc)
+        INY
+        JMP .FB_5A
+.FB_HIT:TYA
+        BEQ .FB_GO         ; < 4,352 cycles -> was V=0..7, not VBL! Wait for next $7F->$5A!
+        RTS
+
+KEEPALIVE_COLORBURST:
+        LDA IS_IIE
+        BNE .KC_E0
+        ; Apple ][+: wait for $7F at V=248..261 (7-cyc BMI loop never misses 8-cyc hole!)
+.KC_I7F:LDA LORES           ; 4 cyc (matches verified outrun_lt!)
+        BMI .KC_I7F        ; 3 cyc (skips all $A0..$FF visible/hole bytes in 7 cyc!)
+        CMP #$7F           ; 2 cyc (rejects $5A at V=192..199!)
+        BNE .KC_I7F        ; 3 cyc
+        BEQ .KC_W0         ; Always taken -> now in V=248..261, next $5A is V=0!
+.KC_E0: LDA RDVBL          ; Apple //e: wait until V=0 (bit 7 == 1, active display)
+        BPL .KC_E0
+        ; 1) Catch $5A sentinel at V=0 (7-cyc BMI loop: 100% guaranteed hit on V=0!)
+.KC_W0: LDA LORES           ; 4 cyc (reads at h0 in 17..24)
+        BMI .KC_W0         ; 3 cyc taken / 2 cyc fallthrough
+        CMP #$5A           ; 2 cyc (rejects $7F on V=248..261!)
+        BNE .KC_W0         ; 3 cyc taken / 2 cyc exit -> 7 cyc elapsed since read!
+        ; 2) V=1 binary search #1: delay 59 cyc so 2nd LDA LORES reads at (h0 + 4) in 21..28!
+        LDX #11            ; 2 cyc
+.KC_D1: DEX                ; 11*5 - 1 = 54 cyc
+        BNE .KC_D1         ; (56 cyc)
+        BIT $00            ; 3 cyc -> 56 + 3 = 59 cyc!
+        LDA LORES           ; 4 cyc (reads at h0 + 4 on V=1)
+        CMP #$5A           ; 2 cyc
+        BNE .KC_H1         ; 3 cyc if h0 in 21..24 -> arrives at hcyc 31..34!
+        NOP                ; 2 cyc \ if h0 in 17..20: 2(BNE)+2+3 = 7 cyc (+4 extra!)
+        BIT $00            ; 3 cyc / -> ALSO arrives at hcyc 31..34!
+.KC_H1: ; 3) V=2 binary search #2: delay 54 cyc so 3rd LDA LORES reads at 23..26!
+        LDX #10            ; 2 cyc
+.KC_D2: DEX                ; 10*5 - 1 = 49 cyc
+        BNE .KC_D2         ; (51 cyc)
+        BIT $00            ; 3 cyc -> 51 + 3 = 54 cyc!
+        LDA LORES           ; 4 cyc (reads at 23..26 on V=2)
+        CMP #$5A           ; 2 cyc
+        BNE .KC_H2         ; 3 cyc if h1 in 23..24 -> arrives at hcyc 31..32!
+        BIT $00            ; 3 cyc (2(BNE)+3 = 5 cyc, +2 extra!) -> ALSO arrives at hcyc 31..32!
+.KC_H2: ; 4) Delay 50 cyc so 1st LDA TXTSET toggles at hcyc 19..20 on V=3!
+        LDY #159           ; 2 cyc (159 active lines: V=3..161; V=0..2 is solid black $A0 top!)
+        LDX #$09           ; 2 cyc
+.KC_D3: DEX                ; 9*5 - 1 = 44 cyc
+        BNE .KC_D3         ; (48 cyc)
+        NOP                ; 2 cyc -> 48 + 2 = 50 cyc!
+        ; 5) Exact 65-cycle scanline loop (47 cyc Text active + 18 cyc HBL colorburst!)
+.KC_LP: LDA TXTSET         ; 4 cyc -> toggles TXT=1 at hcyc 19..20 (after burst 14..17, 5-6 cyc before Col 0!)
+        LDX #$07           ; 2 cyc
+.KC_A:  DEX                ; 7*5 - 1 = 34 cyc
+        BNE .KC_A          ; (36 cyc)
+        NOP                ; 2 cyc
+        NOP                ; 2 cyc
+        BIT $00            ; 3 cyc -> 4 + 36 + 7 = 47 cyc!
+.KC_TC: LDA TXTCLR         ; 4 cyc -> toggles TXT=0 (BURST ON!) at hcyc 1..2 (after Col 39, before HSYNC!)
+        NOP                ; 2 cyc
+        NOP                ; 2 cyc
+        NOP                ; 2 cyc
+        BIT $00            ; 3 cyc -> 4 + 9 = 13 cyc
+        DEY                ; 2 cyc
+        BNE .KC_LP         ; 3 cyc -> 47 + 13 + 2 + 3 = EXACTLY 65 CYCLES!
+        RTS
+
+
+NEXT_RNG:
+        LDA RNG_SEED
+        LSR A
+        BCC .NR_OK
+        EOR #$B8
+.NR_OK: STA RNG_SEED
+        RTS
+
+; ============================================================================
+; Mode 6 (LH/HI) mid-screen raster split: Lo-Res P2 (rows 0..13) -> HGR1 (rows 14..19)
+;   - Apple //e:     locks directly to RDVBL ($C019) 0->1 edge (V=0), PAD=10!
+;   - Apple ][ / ][+: skips PH7 + V=192..199, locks via LDA MIXSET/CMP #$5A, PAD=6!
+;   - Apple IIgs:    locks to inverted RDVBL 1->0 edge (V=0) at 1.023 MHz, PAD=10!
+; Continuous TXTCLR=0 keeps NTSC colorburst locked the entire frame.
+; ============================================================================
+SPLIT_LO_TO_HI:
+        LDA IS_IIE
+        BEQ .SL_IIP
+        CMP #$03
+        BEQ .SL_GS
+        ; //e: if PH7 (PHASE&7==0) already ran past V=0 into active display, don't wait 1.34 frames!
+        LDA PHASE
+        AND #$07
+        BNE .SL_W1
+        LDA RDVBL
+        BPL .SL_W2         ; Still in VBL? Wait normally for V=0!
+        LDY #90            ; Already at ~V=21 -> wait 90 lines (~V=111) and flip immediately!
+        LDA #10
+        JMP .SL_CPY
+.SL_W1: LDA RDVBL          ; //e: wait until inside VBL (bit 7 == 0)
+        BMI .SL_W1
+.SL_W2: LDA RDVBL          ; //e: wait until exact V=0 active display (bit 7 == 1)!
+        BPL .SL_W2
+        LDA #10            ; Hardware-verified //e RDVBL PAD
+        BNE .SL_CNT
+.SL_GS: LDA GS_COPY        ; IIgs ROM 01/00 at 2.8 MHz: drop to 1.023 MHz for exact delay!
+        BEQ .SL_G0
+        LDA GS_CYAREG
+        AND #$7F
+        STA GS_CYAREG
+.SL_G0: LDA PHASE
+        AND #$07
+        BNE .SL_G1
+        LDA RDVBL
+        BMI .SL_G2         ; Still in VBL (bit 7 == 1)? Wait normally for V=0!
+        LDY #90            ; Already at ~V=21 -> wait 90 lines (~V=111) and flip immediately!
+        LDA #10
+        JMP .SL_CPY
+.SL_G1: LDA RDVBL          ; IIgs: wait until inside VBL (bit 7 == 1)
+        BPL .SL_G1
+.SL_G2: LDA RDVBL          ; IIgs: wait until exact V=0 active display (bit 7 == 0)!
+        BMI .SL_G2
+        LDA #10            ; Best guess matching //e RDVBL PAD
+        BNE .SL_CNT
+.SL_IIP:
+        ; PH7 (PHASE&7==0) ends at ~V=20 (past V=0) -> skip split to avoid catching V=192!
+        LDA PHASE
+        AND #$07
+        BNE .SL_SK0
+        RTS
+.SL_SK0:; Skip past V=192..199 ($5A window) so .SL_5A ALWAYS locks onto V=0 (never V=192)!
+        LDY #10
+.SL_SK: LDX #11
+.SL_SI: DEX
+        BNE .SL_SI
+        NOP
+        NOP
+        DEY
+        BNE .SL_SK
+.SL_5A: LDA MIXSET         ; ][ / ][+: exact hardware-verified V=0 $5A lock (no $7F/BMI!)
+        CMP #$5A
+        BNE .SL_5A
+        LDA #6             ; Hardware-verified ][+ Rev 4 PAD
+.SL_CNT:LDY #111           ; Exact 111 x 65 cyc delay -> flip right before row 14 (V=112)!
+.SL_CPY:PHA
+        BNE SL_LP
+; Apple //c entry right after WAIT_VBL_IIC (exact V=192): 70 + 111 = 181 lines, PAD=11!
+SPLIT_IIC_EARLY:
+        LDA #11            ; Hardware-verified //c PAD ($0B)
+        PHA
+        LDY #181           ; 70 (V=192->V=0) + 111 (V=0->V=112) = 181 scanlines!
+SL_LP:  LDX #11            ; 2 cyc
+.SL_IN: DEX                ; 11*5 - 1 = 54 cyc
+        BNE .SL_IN         ; (56 cyc)
+        NOP                ; 2 cyc
+        NOP                ; 2 cyc
+        DEY                ; 2 cyc
+        BNE SL_LP          ; 3 cyc -> EXACT 65 cyc/line!
+        PLA
+        TAX
+.SL_PD: DEX
+        BNE .SL_PD
+        LDA TXTPAGE1       ; 4 cyc -> switch to Page 1!
+        LDA HIRES          ; 4 cyc -> switch to HGR1! (rows 14..19 stay solid HGR1!)
+        LDA GS_COPY        ; Restore 2.8 MHz Fast on ROM 01/00 IIgs if active!
+        BEQ .SL_RT
+        LDA GS_CYAREG
+        ORA #$80
+        STA GS_CYAREG
+.SL_RT: RTS
+
+; Fold lowercase Apple II ASCII ($E1..$FA = 'a'..'z') to uppercase ($C1..$DA = 'A'..'Z')
+UPCASE_KEY:
+        CMP #$E1
+        BCC .UK_RT
+        CMP #$FB
+        BCS .UK_RT
+        AND #$DF
+.UK_RT: RTS
+
+; 60Hz Keyboard & Joystick Button Poller (accepts upper & lowercase, instant Q/P/M/F, PB0/PB1 auto-joy!)
+READ_INPUT:
+        LDA KBD
+        BPL .RI_BTN
+        BIT KBDSTRB
+        LDX #$00
+        STX PB0_HOLD       ; Any key cancels PB0 hold timer (blocks Alt+Tab KEY->JOY glitch!)
+        JSR UPCASE_KEY
+        CMP #$D1           ; 'Q'/'q' -> immediate quit
+        BNE .RI_CHK_P
+        LDA #$01
+        STA QUIT_FLAG
+        RTS
+.RI_CHK_P:
+        CMP #$D0           ; 'P' -> toggle Keyboard / Joystick-Paddle mode!
+        BNE .RI_CHK_M
+        LDA JOY_MODE
+        EOR #$01
+        STA JOY_MODE
+        LDA #$00
+        STA STEER_TMR
+        LDA #64
+        STA PDL_VAL
+        RTS
+.RI_CHK_M:
+        CMP #$CD           ; 'M' -> toggle Sound Mute ON/OFF!
+        BNE .RI_CHK_F
+        LDA MUTE_FLG
+        EOR #$01
+        STA MUTE_FLG
+        RTS
+.RI_CHK_F:
+        CMP #$C6           ; 'F' -> toggle 60Hz Hybrid / Zero-Flicker Solid Lo-Res!
+        BNE .RI_CHK_C
+        LDA NO_FLICKER
+        EOR #$01
+        STA NO_FLICKER
+        RTS
+.RI_CHK_C:
+        CMP #$C3           ; 'C' -> toggle Colorburst Keepalive ON/OFF for LT mode!
+        BNE .RI_CHK_V
+        LDA KA_EN
+        EOR #$01
+        STA KA_EN
+        RTS
+.RI_CHK_V:
+        CMP #$D6           ; 'V' -> cycle video mode (0..6 -> 0)
+        BNE .RI_CHK_1
+        INC VIDEO_MODE
+        LDA VIDEO_MODE
+        CMP #$07
+        BCC .RI_MS
+        LDA #$00
+        STA VIDEO_MODE
+.RI_MS: LDA #$01
+        STA MODE_DIRTY
+        JMP DRAW_MODE_BADGE
+.RI_CHK_1:
+        CMP #$B1           ; '1'..'7' -> select mode 0..6 directly!
+        BCC .RI_LAT
+        CMP #$B8
+        BCS .RI_LAT
+        SEC
+        SBC #$B1
+        STA VIDEO_MODE
+        LDA #$01
+        STA MODE_DIRTY
+        JMP DRAW_MODE_BADGE
+.RI_LAT:STA KEY_LATCH
+        RTS
+.RI_BTN:
+        ; Explicit 'P' toggles KEY/JOY mode (don't let floating PB0/PB1 hijack brake!)
+        RTS
+
+; VSync-Safe Analog Joystick/Paddle X-Axis Reader (Runs ONLY in Phase 5!)
+; Exact 22-cycle loop x max 128 = 2,816 cyc MAX (1:2 scale of ROM PREAD 0..255!)
+; Phase 5 worst case: ~1,080 (Text rows 10..13) + 2,830 = ~3,910 cyc (< 4,550 VBL!)
+READ_PADDLE_X:
+        LDA JOY_MODE
+        BEQ .RP_RET
+        LDA GS_COPY
+        BEQ .RP_GO
+        LDA GS_CYAREG      ; ROM 01 IIgs in 2.8 MHz Fast: drop to 1.023 MHz for exact RC count!
+        AND #$7F
+        STA GS_CYAREG
+.RP_GO: LDA PTRIG          ; 4 cyc: strobe 558 analog RC timers
+        LDY #$00           ; 2 cyc
+.RP_LP: LDA PDL0           ; 4 cyc: bit 7 = 1 while RC timer active
+        BPL .RP_ST         ; 2 cyc (not taken)
+        INY                ; 2 cyc
+        PHA                ; 3 cyc
+        PLA                ; 4 cyc
+        NOP                ; 2 cyc
+        CPY #128           ; 2 cyc
+        BNE .RP_LP         ; 3 cyc -> exact 22 cyc/iter! (0=left, 64=center, 128=right)
+.RP_ST: STY PDL_VAL
+        LDA GS_COPY
+        BEQ .RP_RET
+        LDA GS_CYAREG      ; Restore 2.8 MHz Fast on ROM 01 IIgs
+        ORA #$80
+        STA GS_CYAREG
+.RP_RET:RTS
+
+; Consumed ONCE per tick in Phase 0 so held-key repeat NEVER spikes draw cycles!
+; Supports A/D, J/L, and Apple ][+ Left/Right Arrows ($88/$95), plus 1-tick steering
+; follow-through (STEER_TMR) so real Apple ][+ keyboards (no auto-repeat!) steer smoothly!
+APPLY_INPUT:
+        LDA KEY_LATCH
+        BEQ .AI_JOY_CHK
+        LDX #$00
+        STX KEY_LATCH
+        CMP #$C1           ; 'A'
+        BEQ .KEY_L
+        CMP #$CA           ; 'J'
+        BEQ .KEY_L
+        CMP #$88           ; Left Arrow (Apple ][+ <-)
+        BEQ .KEY_L
+        CMP #$C4           ; 'D'
+        BEQ .KEY_R
+        CMP #$CC           ; 'L'
+        BEQ .KEY_R
+        CMP #$95           ; Right Arrow (Apple ][+ ->)
+        BEQ .KEY_R
+        CMP #$D7           ; 'W' (Gas)
+        BEQ .KEY_G
+        CMP #$C9           ; 'I'
+        BEQ .KEY_G
+        CMP #$D3           ; 'S' (Brake)
+        BEQ .KEY_B
+        CMP #$CB           ; 'K'
+        BEQ .KEY_B
+.AI_JOY_CHK:
+        LDA JOY_MODE
+        BNE .JOY_DRIVE
+        ; Keyboard follow-through tick for real Apple ][+ (no hardware key auto-repeat!)
+        LDX #$00
+        LDA STEER_TMR
+        BEQ .AI_DONE
+        STX STEER_TMR      ; STX preserves N flag from LDA STEER_TMR!
+        BMI .STEER_L_JMP
+        JMP .STEER_R
+.STEER_L_JMP:
+        JMP .STEER_L
+.AI_DONE:
+        RTS
+
+.KEY_L: STX JOY_MODE       ; Steering never overrides Brake/Throttle!
+        LDA #$FF           ; 1 smooth follow-through tick left for Apple ][+ single-tap steering!
+        STA STEER_TMR
+        JMP .STEER_L
+.KEY_R: STX JOY_MODE       ; Steering never overrides Brake/Throttle!
+        LDA #$01           ; 1 smooth follow-through tick right for Apple ][+ single-tap steering!
+        STA STEER_TMR
+        JMP .STEER_R
+.KEY_G: STX JOY_MODE
+        JMP .GAS
+.KEY_B: STX JOY_MODE
+        STX STEER_TMR
+        JMP .BRAKE
+
+; --- Analog Joystick / Paddle Driving (PDL0 proportional steer, PB0=Gas, PB1=Brake) ---
+.JOY_DRIVE:
+        ; 1) Pedals: PB1 = Brake, PB0 = Gas (release = coast!)
+        LDA PB1
+        BPL .JD_GAS
+        LDA #$00
+        STA THROTTLE
+        LDA #$03
+        STA BRAKE_TMR
+        LDA SPEED
+        SEC
+        SBC #18
+        BCS .JD_BRK_OK
+        LDA #$00
+.JD_BRK_OK:
+        STA SPEED
+        JMP .JD_STEER
+.JD_GAS:LDA PB0
+        BPL .JD_COAST
+        LDA #$01
+        STA THROTTLE
+        LDA #$00
+        STA BRAKE_TMR
+        JMP .JD_STEER
+.JD_COAST:
+        LDA #$00
+        STA THROTTLE
+
+.JD_STEER:
+        ; 2) Proportional steering from PDL_VAL (0..128, center deadzone 50..78)
+        LDA PDL_VAL
+        CMP #50
+        BCC .JD_LEFT
+        CMP #79
+        BCS .JD_RIGHT
+        RTS                ; Inside deadzone: straight!
+
+.JD_LEFT:
+        LDX #$01           ; Gentle left (26..49)
+        CMP #26
+        BCS .JDL_GO
+        LDX #$02           ; Hard left (0..25)
+.JDL_GO:STX TMP_A
+        LDA SPEED
+        BEQ .AI_DONE
+        LDA PLAYER_X
+        SEC
+        SBC TMP_A
+        BMI .SL_NEG
+        STA PLAYER_X
+        RTS
+
+.JD_RIGHT:
+        LDX #$01           ; Gentle right (79..101)
+        CMP #102
+        BCC .JDR_GO
+        LDX #$02           ; Hard right (102..128)
+.JDR_GO:STX TMP_A
+        LDA SPEED
+        BEQ .SL_RET
+        LDA PLAYER_X
+        CLC
+        ADC TMP_A
+        BMI .SR_OK
+        CMP #19
+        BCC .SR_OK
+        LDA #18
+        JMP .SR_OK
+
+.STEER_L:
+        LDA SPEED
+        BEQ .SL_RET
+        LDA PLAYER_X
+        SEC
+        SBC #$02
+        BMI .SL_NEG
+        STA PLAYER_X
+        RTS
+.SL_NEG:CMP #$EE           ; Clamp >= -18 ($EE, deep on grass without hiding road!)
+        BCS .SL_OK
+        LDA #$EE
+.SL_OK: STA PLAYER_X
+.SL_RET:RTS
+
+.STEER_R:
+        LDA SPEED
+        BEQ .SL_RET
+        LDA PLAYER_X
+        CLC
+        ADC #$02
+        BMI .SR_OK
+        CMP #19            ; Clamp <= +18
+        BCC .SR_OK
+        LDA #18
+.SR_OK: STA PLAYER_X
+        RTS
+
+.GAS:
+        LDA #$01
+        STA THROTTLE
+        LDA #$00
+        STA BRAKE_TMR
+        LDA SPEED
+        CLC
+        ADC #$02           ; Realistic throttle response (no instant warp-speed mashing!)
+        CMP #181
+        BCC .G_OK
+        LDA #180
+.G_OK:  STA SPEED
+        RTS
+
+.BRAKE:
+        LDA #$00
+        STA THROTTLE
+        LDA #$03
+        STA BRAKE_TMR
+        LDA SPEED
+        SEC
+        SBC #18
+        BCS .BR_OK
+        LDA #$00
+.BR_OK: STA SPEED
+        RTS
+
+; ============================================================================
+; 4. 30HZ PHYSICS, TRACK CURVES, TRAFFIC & COLLISIONS
+; ============================================================================
+UPDATE_PHYSICS:
+        LDA #$00
+        STA SFX_REQ
+
+        ; Decay brake, crash, and checkpoint banner timers
+        LDA BRAKE_TMR
+        BEQ .UP_CR
+        DEC BRAKE_TMR
+.UP_CR:
+        LDA CRASH_TMR
+        BEQ .UP_CM
+        DEC CRASH_TMR
+.UP_CM: LDA CHK_MSG_TMR
+        BEQ .UP_OFF
+        DEC CHK_MSG_TMR
+
+.UP_OFF:
+        ; Check if off-road (|PLAYER_X| > 14 -> deep drag on green grass! Max 35 MPH!)
+        LDA #$00
+        STA OFFROAD_FLG
+        LDA PLAYER_X
+        BPL .UP_ABS
+        EOR #$FF
+        CLC
+        ADC #$01
+.UP_ABS:CMP #15
+        BCC .UP_ACCEL
+        LDA #$01
+        STA OFFROAD_FLG
+        ; Check roadside palm tree crash when off-road (|PLAYER_X| >= 15 clips palm at cx+-17!)
+        LDA CRASH_TMR
+        BNE .UP_GR_DRAG
+        LDA ROAD_ST+12
+        AND #$02
+        BEQ .UP_GR_DRAG
+        LDA SPEED
+        CMP #25
+        BCC .UP_GR_DRAG
+        ; SMASHED INTO A PALM TREE!!
+        LDA #$0A
+        STA CRASH_TMR
+        LDA #$06
+        STA CRASH_SFX
+        LDA #$05
+        STA SPEED
+        JMP .UP_MOVE
+.UP_GR_DRAG:
+        ; Hard drag on grass: decelerate sharply down to 35 MPH!
+        LDA SPEED
+        CMP #37
+        BCC .UP_GR_CAP
+        SEC
+        SBC #14
+        CMP #35
+        BCS .UP_GR_ST
+        LDA #35
+.UP_GR_ST:
+        STA SPEED
+        JMP .UP_MOVE
+.UP_GR_CAP:
+        LDA THROTTLE
+        BEQ .UP_COAST
+        LDA SPEED
+        CLC
+        ADC #$02
+        CMP #36
+        BCC .UP_GR_ST
+        LDA #35
+        JMP .UP_GR_ST
+
+.UP_ACCEL:
+        LDA THROTTLE
+        BEQ .UP_COAST
+        LDA SPEED
+        CLC
+        ADC #$03           ; Realistic Ferrari gearing: ~8s from 0 to 180 MPH!
+        CMP #181
+        BCC .UP_SPD_OK
+        LDA #180
+.UP_SPD_OK:
+        STA SPEED
+        JMP .UP_MOVE
+
+.UP_COAST:
+        LDA SPEED
+        BEQ .UP_MOVE
+        SEC
+        SBC #$03
+        BCS .UP_CST_OK
+        LDA #$00
+.UP_CST_OK:
+        STA SPEED
+
+.UP_MOVE:
+        ; Advance road position proportionally to SPEED (max step = 4 for <=6 flips!)
+        LDA SPEED
+        LSR A
+        LSR A
+        LSR A              ; 0..22
+        CLC
+        ADC SPEED_ACC
+        STA SPEED_ACC
+        CMP #$04
+        BCC .UP_CENTRIF
+
+        LSR A
+        LSR A              ; step = 1..4 (guarantees <=6 stripe flips & <4000 cyc/phase!)
+        CMP #$05
+        BCC .STEP_OK
+        LDA #$04
+.STEP_OK:
+        STA TMP_A
+        LDA SPEED_ACC
+        AND #$03
+        STA SPEED_ACC
+
+        ; Add BCD score ONLY while driving on the road (no free grass points!)
+        LDA OFFROAD_FLG
+        BNE .UP_NO_SC
+        SED
+        CLC
+        LDA SCORE_LO
+        ADC TMP_A
+        STA SCORE_LO
+        LDA SCORE_MID
+        ADC #$00
+        STA SCORE_MID
+        LDA SCORE_HI
+        ADC #$00
+        STA SCORE_HI
+        CLD
+.UP_NO_SC:
+
+        ; Advance ROAD_POS (INCREASE so stripes & palms rush FORWARD from horizon to camera!)
+        LDA ROAD_POS
+        CLC
+        ADC TMP_A
+        STA ROAD_POS
+
+        ; Advance track segment distance (2x TMP_A -> 6 segments = ~21s @ 180 MPH, ~65s on grass!)
+        LDA TMP_A
+        ASL A
+        CLC
+        ADC SEG_DIST
+        STA SEG_DIST
+        BCC .UP_CENTRIF
+
+        ; Next track segment!
+        INC SEG_IDX
+        LDA SEG_IDX
+        AND #$0F
+        STA SEG_IDX
+
+        ; Check Checkpoint (every 4 segments!)
+        DEC SEG_CHK
+        BNE .UP_CENTRIF
+        LDA #$04
+        STA SEG_CHK
+        LDA #$04           ; Trigger 4-note ascending Checkpoint fanfare!
+        STA CHK_SFX
+        LDA #20            ; Show upper-sky "* CHECKPOINT! +16 SEC *" banner (~2.6s)!
+        STA CHK_MSG_TMR
+        SED
+        CLC
+        LDA STAGE_BCD
+        ADC #$01
+        STA STAGE_BCD
+        CLC
+        LDA TIME_BCD
+        ADC #$16           ; +16 seconds checkpoint bonus (real arcade pressure!)
+        BCC .CHK_T_OK
+        LDA #$99
+.CHK_T_OK:
+        STA TIME_BCD
+        CLD
+
+.UP_CENTRIF:
+        ; Update approaching checkpoint road line row ($FF = none, 0..13 = rushing toward car!)
+        LDA #$FF
+        STA CHK_ROW
+        LDA SEG_CHK
+        CMP #$01
+        BNE .UP_CV
+        LDA SEG_DIST
+        CMP #$90
+        BCC .UP_CV
+        SEC
+        SBC #$90
+        LSR A
+        LSR A
+        LSR A              ; 0..13 exact road row!
+        STA CHK_ROW
+.UP_CV:
+        ; Smoothly ease ROAD_CURVE toward TRACK_CURVE[SEG_IDX]
+        LDX SEG_IDX
+        LDA TRACK_CURVE,X
+        CMP ROAD_CURVE
+        BEQ .UP_PUSH
+        SEC
+        SBC ROAD_CURVE
+        BMI .CURVE_DEC
+        INC ROAD_CURVE
+        JMP .UP_PUSH
+.CURVE_DEC:
+        DEC ROAD_CURVE
+
+.UP_PUSH:
+        ; Authentic OutRun centrifugal force: sharp curves at high speed pull by 2 cols!
+        LDA SPEED
+        CMP #55
+        BCC .UP_PARALLAX
+        LDA ROAD_CURVE
+        BEQ .UP_PARALLAX
+        BMI .PUSH_R
+        ; Determine push strength: 1 normally, 2 if SPEED >= 120 and ROAD_CURVE >= 4
+        LDX #$01
+        CMP #$04
+        BCC .PL_GO
+        LDA SPEED
+        CMP #120
+        BCC .PL_GO
+        LDX #$02
+.PL_GO: STX TMP_A
+        LDA PLAYER_X
+        SEC
+        SBC TMP_A
+        CMP #$EE
+        BPL .PUSH_ST
+        LDA #$EE
+        JMP .PUSH_ST
+.PUSH_R:
+        ; Negative curve: push right by 1, or 2 if SPEED >= 120 and ROAD_CURVE <= -4 ($FC)
+        LDX #$01
+        CMP #$FD           ; >= -3 ($FD,$FE,$FF) -> gentle curve
+        BCS .PR_GO
+        LDA SPEED
+        CMP #120
+        BCC .PR_GO
+        LDX #$02
+.PR_GO: STX TMP_A
+        LDA PLAYER_X
+        CLC
+        ADC TMP_A
+        CMP #19
+        BMI .PUSH_ST
+        LDA #18
+.PUSH_ST:
+        STA PLAYER_X
+
+.UP_PARALLAX:
+        ; Parallax distant mountains when curving at speed!
+        LDA SPEED
+        CMP #40
+        BCC .UP_TIMER
+        LDA ROAD_CURVE
+        BEQ .UP_TIMER
+        LDA TICK
+        AND #$06
+        BNE .UP_TIMER
+        LDA ROAD_CURVE
+        BMI .BG_R
+        DEC BG_OFF
+        JMP .BG_WRAP
+.BG_R:  INC BG_OFF
+.BG_WRAP:
+        LDA BG_OFF
+        AND #$1F
+        STA BG_OFF
+
+.UP_TIMER:
+        ; 1-second countdown timer (~8 physics ticks = 1 sec)
+        DEC SEC_TMR
+        BNE .UP_CARS
+        LDA #$08
+        STA SEC_TMR
+        LDA TIME_BCD
+        BEQ .UP_CARS
+        SED
+        SEC
+        SBC #$01
+        STA TIME_BCD
+        CLD
+
+.UP_CARS:
+        ; Traffic approaches faster on higher stages!
+        LDA STAGE_BCD
+        AND #$07
+        ASL A
+        ASL A
+        ASL A              ; +8..+56 extra approach speed by stage
+        CLC
+        ADC #$1A
+        STA TMP_A
+        LDX #$00
+.CAR_LP:
+        ; Relative traffic speed vs cruising traffic (~60 MPH):
+        ;   SPEED >= 60 -> player overtakes traffic (CAR_Z increases toward player)
+        ;   SPEED <  60 -> traffic pulls away forward (CAR_Z decreases toward horizon!)
+        LDA SPEED
+        CMP #60
+        BCC .CAR_AWAY
+        SEC
+        SBC #60
+        CLC
+        ADC TMP_A
+        CLC
+        ADC CAR_ZF,X
+        STA CAR_ZF,X
+        BCC .CAR_CHK_HIT
+        INC CAR_Z,X
+        LDA CAR_Z,X
+        CMP #14
+        BCC .CAR_CHK_HIT
+        LDA #$00           ; Respawn overtaken car at horizon
+        BEQ .CAR_RSP
+.CAR_AWAY:
+        LDA #60
+        SEC
+        SBC SPEED          ; 1..60 (fastest pull-away when stopped at 0 MPH!)
+        STA TMP_B
+        LDA CAR_ZF,X
+        SEC
+        SBC TMP_B
+        STA CAR_ZF,X
+        BCS .CAR_AW_DN
+        DEC CAR_Z,X
+        BPL .CAR_AW_DN
+        LDA #13            ; Car drove off horizon -> respawn behind in a lane AVOIDING player!
+        STA CAR_Z,X
+        LDA PLAYER_X
+        BMI .CR_PL
+        CMP #$05
+        BCS .CR_PR
+        ; Player in center lane -> pick left ($FF) or right ($01)
+        JSR NEXT_RNG
+        AND #$01
+        BEQ .CR_L
+.CR_R:  LDA #$01
+        BNE .CR_SL
+.CR_PL: CMP #$FC           ; Player in left lane (<-4) -> pass on right!
+        BCC .CR_R
+        JSR NEXT_RNG
+        AND #$01
+        BEQ .CR_L
+        BNE .CR_R
+.CR_PR: ; Player in right lane (>+4) -> pass on left!
+.CR_L:  LDA #$FF
+.CR_SL: STA CAR_LANE,X
+        JSR NEXT_RNG
+        AND #$03
+        TAY
+        LDA CAR_COLORS,Y
+        STA CAR_CLR,X
+        JMP .CAR_NEXT
+.CAR_RSP:
+        STA CAR_Z,X
+        JSR NEXT_RNG
+        AND #$03
+        TAY
+        LDA LANE_CHOICES,Y
+        STA CAR_LANE,X
+        JSR NEXT_RNG
+        AND #$03
+        TAY
+        LDA CAR_COLORS,Y
+        STA CAR_CLR,X
+.CAR_AW_DN:
+        JMP .CAR_NEXT
+
+.CAR_CHK_HIT:
+        LDA CRASH_TMR
+        BNE .CAR_NEXT
+        LDA CAR_Z,X
+        CMP #11
+        BCC .CAR_NEXT
+        STX TMP_CNT
+        JSR CALC_CAR_POS
+        LDX TMP_CNT
+        LDA #14
+        CLC
+        ADC STEER_VIS
+        STA TMP_A
+        LDA TMP_CAR_X
+        BMI .CAR_NEXT
+        CMP TMP_A
+        BCC .CAR_NEXT
+        LDA #22
+        CLC
+        ADC STEER_VIS
+        STA TMP_A
+        LDA TMP_CAR_X
+        CMP TMP_A
+        BCS .CAR_NEXT
+
+        ; CRASH!! Hard slowdown (10 MPH -> ~7s to wind back up!), flash + crunchy SFX!
+        LDA #$0A
+        STA CRASH_TMR
+        LDA #$06           ; 6 multi-frame LFSR crash noise bursts (VBL-safe!)
+        STA CRASH_SFX
+        LDA #10
+        STA SPEED
+        LDA #$00
+        STA CAR_Z,X
+
+.CAR_NEXT:
+        INX
+        CPX #$02
+        BEQ .CAR_DONE
+        JMP .CAR_LP
+.CAR_DONE:
+        RTS
+
+; ============================================================================
+; 5. FAST QUADRATIC 3D ROAD GEOMETRY (~650 cycles!)
+; ============================================================================
+COMPUTE_ROAD:
+        ; Precompute signed 16-bit DDX = ROAD_CURVE * 8 ONCE outside loop!
+        LDA ROAD_CURVE
+        ASL A
+        ASL A
+        ASL A
+        STA DDX_LO
+        LDA ROAD_CURVE
+        BPL .CR_DPOS
+        LDA #$FF
+        BMI .CR_DST
+.CR_DPOS:
+        LDA #$00
+.CR_DST:STA DDX_HI
+
+        ; Compute dynamic Ferrari lateral glide: STEER_VIS = clamp(PLAYER_X / 2, -6, +6)!
+        ; Lets the Ferrari visibly glide across cols 11..27 (13-col travel) for better
+        ; arcade steering feel AND spreading Ferrari pixels to reduce LCD retention!
+        LDA PLAYER_X
+        CMP #$80           ; Signed arithmetic shift right (/ 2): C = sign bit
+        ROR A
+        BPL .CR_SVP
+        CMP #$FA           ; Clamp >= -6 ($FA)
+        BCS .CR_SVS
+        LDA #$FA
+        BNE .CR_SVS
+.CR_SVP:CMP #$07           ; Clamp <= +6
+        BCC .CR_SVS
+        LDA #$06
+.CR_SVS:STA STEER_VIS
+
+        ; Start at bottom row (i = 13): center = 20 + STEER_VIS - PLAYER_X
+        ; (Preserves exact visual Ferrari-to-road offset = PLAYER_X across full glide!)
+        LDA #20
+        CLC
+        ADC STEER_VIS
+        SEC
+        SBC PLAYER_X
+        STA CURVE_HI
+        LDA #$80
+        STA CURVE_LO
+        LDA #$00
+        STA DX_LO
+        STA DX_HI
+
+        LDA ROAD_POS
+        CLC
+        ADC PERSP_Z+13
+        AND #$30
+        STA PREV_BAND
+
+        LDX #13
+.CR_LP:
+        LDA CURVE_HI
+        STA ROAD_CX,X
+
+        ; Compute stripe phase (bit 0) & exact 1-palm-per-4-stripe transition (bit 1)
+        LDA ROAD_POS
+        CLC
+        ADC PERSP_Z,X
+        STA TMP_A
+        AND #$10
+        BEQ .CR_ST0
+        LDA #$01
+.CR_ST0:STA TMP_B
+        LDA TMP_A
+        AND #$30
+        CMP PREV_BAND
+        STA PREV_BAND
+        BEQ .CR_NO_PALM
+        CMP #$00
+        BNE .CR_NO_PALM
+        LDA TMP_B
+        ORA #$02
+        STA TMP_B
+.CR_NO_PALM:
+        LDA TMP_B
+        STA ROAD_ST,X
+
+        ; Integrate slope & position (16-bit signed)
+        CLC
+        LDA DX_LO
+        ADC DDX_LO
+        STA DX_LO
+        LDA DX_HI
+        ADC DDX_HI
+        STA DX_HI
+
+        CLC
+        LDA CURVE_LO
+        ADC DX_LO
+        STA CURVE_LO
+        LDA CURVE_HI
+        ADC DX_HI
+        STA CURVE_HI
+
+        DEX
+        BPL .CR_LP
+        RTS
+
+; Copy current geometry & overlay positions into OLD_* after both pages drew!
+SAVE_OLD_GEOM:
+        LDX #13
+.SG_LP: LDA ROAD_CX,X
+        STA OLD_CX,X
+        LDA ROAD_ST,X
+        STA OLD_ST,X
+        DEX
+        BPL .SG_LP
+
+        ; Save current rendered car positions into OLD_CROW/OLD_CX0/OLD_CW
+        LDX #$00
+.SC_LP: STX TMP_CNT
+        JSR CALC_CAR_POS
+        LDX TMP_CNT
+        LDA TMP_ROW
+        STA OLD_CROW,X
+        LDA TMP_CAR_X
+        STA OLD_CX0,X
+        LDA TMP_W
+        STA OLD_CW,X
+        INX
+        CPX #$02
+        BNE .SC_LP
+        LDA CHK_ROW
+        STA OLD_CHK_ROW
+        RTS
+
+; ============================================================================
+; 6. INITIAL FULL LO-RES RENDER (Called ONCE in NEW_GAME)
+; ============================================================================
+INIT_LORES_FULL:
+        JSR DRAW_LORES_MTNS
+        LDX #$00
+.IF_LP: STX ROW_I
+        JSR SET_LO_PTR
+        JSR SET_ROW_PARAMS
+        JSR FILL_FULL_LO_ROW
+        LDX ROW_I
+        INX
+        CPX #14
+        BNE .IF_LP
+        JSR DRAW_LORES_PALMS
+        JSR DRAW_LORES_CARS
+        JMP DRAW_LORES_FERRARI
+
+; Helper: Set SCR_PTR to Page 2 address for road row X (screen row X+6)
+SET_LO_PTR:
+        LDA ROW_LO+6,X
+        STA SCR_PTR
+        LDA ROW_HI+6,X
+        CLC
+        ADC #$04
+        STA SCR_PTR+1
+        RTS
+
+; Helper: Compute TMP_C, TMP_L, TMP_R, TMP_STRIPE, TMP_G, TMP_K for road row X
+SET_ROW_PARAMS:
+        LDA ROAD_ST,X
+        AND #$01
+        STA TMP_STRIPE
+        BNE .SRP1
+        LDA #$44
+        STA TMP_G
+        LDA #$14           ; 1x1 split-nibble outer curb: top Dark Green ($4), bottom Red ($1)!
+        STA TMP_K
+        JMP .SRP_E
+.SRP1:  LDA #$88           ; Solid warm coastal brown (25% luma)
+        STA TMP_G
+        LDA #$98           ; 1x1 outer curb: top Brown ($8, 25%), bottom Orange ($9, 50%)!
+        STA TMP_K
+.SRP_E: LDA ROAD_CX,X
+        STA TMP_C
+        SEC
+        SBC ROAD_HW,X
+        STA TMP_L
+        LDA TMP_C
+        CLC
+        ADC ROAD_HW,X
+        STA TMP_R
+        RTS
+
+; Helper: Full fill of current Lo-Res row (SCR_PTR, TMP_L, TMP_R, TMP_C, TMP_G, TMP_K)
+FILL_FULL_LO_ROW:
+        LDA TMP_L
+        BPL .FF_L0
+        LDA #$00
+.FF_L0: CMP #40
+        BCS .FF_ALLG
+        STA TMP_X
+        LDA TMP_R
+        BMI .FF_ALLG
+        CMP #40
+        BCC .FF_R0
+        LDA #39
+.FF_R0: STA TMP_Y
+
+        LDY #39
+        CPY TMP_Y
+        BEQ .FF_ASP
+        LDA TMP_G
+.FF_RG: STA (SCR_PTR),Y
+        DEY
+        CPY TMP_Y
+        BNE .FF_RG
+
+.FF_ASP:LDA #$55
+.FF_AL: STA (SCR_PTR),Y
+        CPY TMP_X
+        BEQ .FF_LGC
+        DEY
+        BPL .FF_AL
+
+.FF_LGC:DEY
+        BMI .FF_CD
+        LDA TMP_G
+.FF_LG: STA (SCR_PTR),Y
+        DEY
+        BPL .FF_LG
+        BMI .FF_CD
+
+.FF_ALLG:
+        LDA TMP_G
+        LDY #39
+.FF_AG: STA (SCR_PTR),Y
+        DEY
+        BPL .FF_AG
+
+.FF_CD: JMP DRAW_LO_CURBS_DASH
+
+; Helper: Lo-Res draws pure grass/asphalt + center dash (Hi-Res draws the crisp diagonal curbs!)
+DRAW_LO_CURBS_DASH:
+.DC_D:  LDA TMP_STRIPE
+        BEQ .DC_RT
+        LDA TMP_C
+        BMI .DC_RT
+        CMP #40
+        BCS .DC_RT
+        TAY
+        LDA #$99           ; Dimmed Sunset Orange center dash (50% luma)
+        STA (SCR_PTR),Y
+.DC_RT: RTS
+
+; Helper: Fill [TMP_X .. TMP_Y] (signed, auto-clamped to 0..39) with A on (SCR_PTR)
+FILL_LO_SPAN:
+        STA TMP_COL
+        LDA TMP_X
+        BPL .FS_L0
+        LDA #$00
+.FS_L0: CMP #40
+        BCS FS_RET
+        STA TMP_X
+        LDA TMP_Y
+        BMI FS_RET
+        CMP #40
+        BCC .FS_R0
+        LDA #39
+.FS_R0: CMP TMP_X
+        BCC FS_RET
+        TAY
+        LDA TMP_COL
+.FS_LP: STA (SCR_PTR),Y
+        CPY TMP_X
+        BEQ FS_RET
+        DEY
+        BPL .FS_LP
+FS_RET: RTS
+
+; Helper: Restore single Lo-Res cell at road row X (0..13), col Y (0..39) to NEW base layer!
+RESTORE_LO_CELL:
+        TYA
+        BMI FS_RET
+        CMP #40
+        BCS FS_RET
+        STX TMP_A
+        STY TMP_B
+        ; Inline SET_LO_PTR (pre-added ROW_HI_P2 saves CLC+ADC on every call!)
+        LDA ROW_LO+6,X
+        STA SCR_PTR
+        LDA ROW_HI_P2,X
+        STA SCR_PTR+1
+        ; Compute NEW L, R, C, stripe for row X
+        LDA ROAD_ST,X
+        AND #$01
+        STA TMP_STRIPE
+        LDA ROAD_CX,X
+        STA TMP_C
+        CMP TMP_B
+        BNE .RLC_NL
+        CPX CHK_ROW
+        BEQ .RLC_CHK
+        LDA TMP_STRIPE
+        BEQ .RLC_ASP
+        LDA #$99           ; Dimmed Orange center dash (50% luma)!
+        BNE .RLC_ST
+.RLC_NL:
+        SEC
+        SBC ROAD_HW,X
+        STA TMP_L
+        LDA TMP_C
+        CLC
+        ADC ROAD_HW,X
+        STA TMP_R
+        LDA TMP_B
+        SEC
+        SBC TMP_L
+        BMI .RLC_LC
+        BEQ .RLC_IN
+        LDA TMP_R
+        SEC
+        SBC TMP_B
+        BMI .RLC_RC
+        BEQ .RLC_IN
+        CPX CHK_ROW
+        BEQ .RLC_CHK
+.RLC_ASP:
+        LDA #$55           ; Asphalt
+        BNE .RLC_ST
+.RLC_IN:
+        CPX CHK_ROW
+        BEQ .RLC_CHK
+        BNE .RLC_ASP       ; Pure asphalt on Lo-Res (Hi-Res draws the real curb!)
+.RLC_CHK:
+        LDA TMP_B
+        AND #$01
+        BNE .RLC_ASP       ; Odd col = dark gray ($55) checker
+        LDA #$AA           ; Even col = light gray ($AA, 50% luma) checker!
+        BNE .RLC_ST
+.RLC_LC:
+        LDA TMP_L
+        SEC
+        SBC #$01
+        CMP TMP_B
+        BEQ .RLC_KRB
+        BNE .RLC_GRS
+.RLC_RC:
+        LDA TMP_R
+        CLC
+        ADC #$01
+        CMP TMP_B
+        BNE .RLC_GRS
+.RLC_KRB:
+        BNE .RLC_GRS       ; Pure grass on Lo-Res (Hi-Res draws the real curb!)
+        BEQ .RLC_GRS
+.RLC_GRS:
+        LDA TMP_STRIPE
+        BNE .RLC_GL
+        LDA #$44
+        BNE .RLC_ST
+.RLC_GL:LDA #$88           ; Solid warm coastal brown (25% luma)
+.RLC_ST:LDY TMP_B
+        STA (SCR_PTR),Y
+        LDX TMP_A
+.RLC_RET:
+        RTS
+
+; ============================================================================
+; 7. INCREMENTAL LO-RES PAGE 2 RENDERER (< 3,200 cycles avg / < 4,400 max!)
+; ============================================================================
+DRAW_LORES_MTNS:
+        LDA BG_OFF
+        CMP LAST_BG_LO
+        BEQ .DLM_RT
+        STA LAST_BG_LO
+        TAX
+        LDY #$00
+.DLM_LP:LDA MTN_LO4,X      ; Doubled 72-byte table: zero wrap math! (~1,080 cyc)
+        STA $0A00,Y
+        LDA MTN_LO5,X
+        STA $0A80,Y
+        INX
+        INY
+        CPY #40
+        BNE .DLM_LP
+.DLM_RT:RTS
+
+; Input: X = start road row, A = end road row (exclusive)
+DRAW_LORES_ROWS:
+        STA ROW_END
+.DLI_LP:STX ROW_I
+        CPX CHK_ROW
+        BEQ .DLI_CHG
+        CPX OLD_CHK_ROW
+        BNE .DLI_NC
+        CPX #$07           ; Rows 7..13 old checkpoint line ALREADY cleaned in Phase 2!
+        BCC .DLI_CHG
+.DLI_NC:LDA ROAD_CX,X
+        CMP OLD_CX,X
+        BNE .DLI_CHG
+        LDA ROAD_ST,X
+        EOR OLD_ST,X
+        AND #$01
+        BNE .DLI_CHG
+        JMP .DLI_NX        ; Identical base row! Skip in ~24 cycles!
+
+.DLI_CHG:
+        ; Inline SET_LO_PTR + SET_ROW_PARAMS (pre-added ROW_HI_P2 saves CLC+ADC!)
+        LDA ROW_LO+6,X
+        STA SCR_PTR
+        LDA ROW_HI_P2,X
+        STA SCR_PTR+1
+        LDA ROAD_ST,X
+        AND #$01
+        STA TMP_STRIPE
+        BNE .DLI_S1
+        LDA #$44
+        STA TMP_G
+        LDA #$14           ; 1x1 outer curb: top Dark Green, bottom Red (bit 7 = 0 -> inner $51)
+        STA TMP_K
+        BNE .DLI_SE
+.DLI_S1:LDA #$88           ; Solid warm coastal brown (25% luma)
+        STA TMP_G
+        LDA #$98           ; 1x1 outer curb: top Brown, bottom Orange (bit 7 = 1 -> inner $59)
+        STA TMP_K
+.DLI_SE:LDA ROAD_CX,X
+        STA TMP_C
+        SEC
+        SBC ROAD_HW,X
+        STA TMP_L
+        LDA TMP_C
+        CLC
+        ADC ROAD_HW,X
+        STA TMP_R
+        LDA OLD_CX,X
+        STA TMP_OC
+        SEC
+        SBC ROAD_HW,X
+        STA TMP_OL
+        LDA TMP_OC
+        CLC
+        ADC ROAD_HW,X
+        STA TMP_OR
+        LDA OLD_ST,X
+        STA TMP_OST
+
+        ; Check if stripe bit flipped on this row
+        EOR ROAD_ST,X
+        AND #$01
+        BEQ .DLI_SAME
+        JMP .DLI_FLIP
+
+.DLI_SAME:
+        ; --- SAME STRIPE COLOR: erase old dash + patch ONLY shifted edges (includes old curbs!) ---
+        LDA TMP_L
+        CMP TMP_OL
+        BEQ .DS_FIN        ; Zero horizontal shift & same stripe -> skip straight to curbs/chk!
+        LDA TMP_STRIPE
+        BEQ .DS_EDG
+        LDY TMP_OC
+        BMI .DS_EDG
+        CPY #40
+        BCS .DS_EDG
+        LDA #$55
+        STA (SCR_PTR),Y
+
+.DS_EDG:
+        LDA TMP_L
+        SEC
+        SBC TMP_OL
+        BMI .DS_SHL
+        ; Shifted RIGHT: [TMP_OL-1..TMP_L-1] -> grass (covers old L outer curb!), [TMP_OR..TMP_R] -> $55 (covers old R bevel+curb!)
+        LDA TMP_OL
+        SEC
+        SBC #$01
+        STA TMP_X
+        LDA TMP_L
+        SEC
+        SBC #$01
+        STA TMP_Y
+        LDA TMP_G
+        JSR FILL_LO_SPAN
+        LDA TMP_OR
+        STA TMP_X
+        LDA TMP_R
+        STA TMP_Y
+        LDA #$55
+        JSR FILL_LO_SPAN
+        JMP .DS_FIN
+
+.DS_SHL:
+        ; Shifted LEFT: [TMP_L..TMP_OL] -> $55 (covers old L curb+bevel!), [TMP_R+1..TMP_OR+1] -> grass (covers old R outer curb!)
+        LDA TMP_L
+        STA TMP_X
+        LDA TMP_OL
+        STA TMP_Y
+        LDA #$55
+        JSR FILL_LO_SPAN
+        LDA TMP_R
+        CLC
+        ADC #$01
+        STA TMP_X
+        LDA TMP_OR
+        CLC
+        ADC #$01
+        STA TMP_Y
+        LDA TMP_G
+        JSR FILL_LO_SPAN
+
+.DS_FIN:JMP .DF_CD         ; Fall into fast inlined 1x1 curb & dash draw!
+
+.DLI_FLIP:
+        ; --- STRIPE FLIPPED: refill ONLY grass outside [TMP_L..TMP_R] + edge delta! ---
+        LDA TMP_OST
+        AND #$01
+        BEQ .DF_GR
+        LDA TMP_OC
+        BMI .DF_GR
+        CMP #40
+        BCS .DF_GR
+        TAY
+        LDA #$55
+        STA (SCR_PTR),Y
+
+.DF_GR: LDA TMP_L
+        BMI .DF_RCHK
+        CMP #40
+        BCS .DF_ALLG
+.DF_RCHK:
+        LDA TMP_R
+        BMI .DF_ALLG
+
+        LDA TMP_L
+        SEC
+        SBC #$01
+        BMI .DF_RGR
+        CMP #40
+        BCC .DF_LG0
+        LDA #39
+.DF_LG0:TAY
+        LDA TMP_G
+.DF_LGL:STA (SCR_PTR),Y
+        DEY
+        BPL .DF_LGL
+
+.DF_RGR:LDA TMP_R
+        CLC
+        ADC #$01
+        BMI .DF_RG0
+        CMP #40
+        BCS .DF_ASP
+        TAY
+        LDA TMP_G
+.DF_RGL:STA (SCR_PTR),Y    ; Fast 13-cyc/px upward right-grass fill!
+        INY
+        CPY #40
+        BNE .DF_RGL
+        BEQ .DF_ASP
+.DF_RG0:
+        LDY #39
+        LDA TMP_G
+.DF_RGZ:STA (SCR_PTR),Y
+        DEY
+        BPL .DF_RGZ
+
+.DF_ASP:LDA TMP_L
+        CMP TMP_OL
+        BEQ .DF_CD
+        SEC
+        SBC TMP_OL
+        BMI .DF_SHL
+        LDA TMP_OR           ; Start at TMP_OR (also restores old inner bevel -> $55!)
+        STA TMP_X
+        LDA TMP_R
+        STA TMP_Y
+        LDA #$55
+        JSR FILL_LO_SPAN
+        JMP .DF_CD
+.DF_SHL:LDA TMP_L
+        STA TMP_X
+        LDA TMP_OL           ; End at TMP_OL (also restores old inner bevel -> $55!)
+        STA TMP_Y
+        LDA #$55
+        JSR FILL_LO_SPAN
+        JMP .DF_CD
+
+.DF_ALLG:
+        LDA TMP_G
+        LDY #39
+.DF_AGL:STA (SCR_PTR),Y
+        DEY
+        BPL .DF_AGL
+
+.DF_CD: ; Pure grass/asphalt on Lo-Res — Hi-Res draws the crisp diagonal curbs!
+        ; Center dash (TMP_C) when TMP_STRIPE == 1 (skip on CHK_ROW to save dash+erase cycles!)
+.DC_ID: LDX ROW_I
+        CPX CHK_ROW
+        BEQ .DCK_DRW
+        LDA TMP_STRIPE
+        BEQ .DLI_CHK
+        LDY TMP_C
+        BMI .DLI_CHK
+        CPY #40
+        BCS .DLI_CHK
+        LDA #$99           ; Dimmed Orange center dash (50% luma)
+        STA (SCR_PTR),Y
+
+.DLI_CHK:
+        CPX OLD_CHK_ROW
+        BNE .DLI_NX
+        CPX #$07           ; Rows 7..13 old checkpoint line ALREADY cleaned in Phase 2!
+        BCS .DLI_NX
+        ; Restore old checkpoint row's even columns back to $55 asphalt (~150 cyc for rows 0..6!)
+        LDA #$55
+        JSR FILL_LO_EVEN
+        ; Restore center dash if stripe==1
+        LDA TMP_STRIPE
+        BEQ .DLI_NX
+        LDY TMP_C
+        BMI .DLI_NX
+        CPY #40
+        BCS .DLI_NX
+        LDA #$99
+        STA (SCR_PTR),Y
+        JMP .DLI_NX
+.DCK_DRW:
+        ; Draw fast crisp Light-Gray/Dark-Gray checkered finish line (50% luma!) on even cols
+        LDA #$AA
+        JSR FILL_LO_EVEN
+
+.DLI_NX:LDX ROW_I
+        INX
+        CPX ROW_END
+        BEQ .DLI_RT
+        JMP .DLI_LP
+.DLI_RT:RTS
+
+; Fast 16-cyc/2-col helper: fill EVEN columns strictly inside (TMP_L .. TMP_R) with A!
+; (Leaves the 1x1 stepped curb bevels at TMP_L and TMP_R intact!)
+FILL_LO_EVEN:
+        STA TMP_COL
+        LDA TMP_L
+        CLC
+        ADC #$01           ; Interior starts at TMP_L + 1
+        BPL .FE_L0
+        LDA #$00
+.FE_L0: CMP #40
+        BCS .FE_RT
+        CLC
+        ADC #$01
+        AND #$FE           ; Lowest EVEN col >= clamped (TMP_L + 1)
+        TAY
+        LDA TMP_R
+        SEC
+        SBC #$01           ; Interior ends at TMP_R - 1
+        BMI .FE_RT
+        CMP #40
+        BCC .FE_R0
+        LDA #39
+.FE_R0: CLC
+        ADC #$01           ; Exclusive upper bound (1..40)
+        STA TMP_Y
+        CPY TMP_Y
+        BCS .FE_RT
+        LDA TMP_COL
+.FE_LP: STA (SCR_PTR),Y    ; 6 cyc
+        INY                ; 2 cyc
+        INY                ; 2 cyc
+        CPY TMP_Y          ; 3 cyc
+        BCC .FE_LP         ; 3 cyc -> 16 cyc per 2 cols!
+.FE_RT: RTS
+
+; Phase 2 offload: if OLD_CHK_ROW is in 7..13, restore its OLD even cols to $55 (+ old dash)
+; BEFORE Phase 4 runs so Phase 4 never pays double checkpoint cost! (~240 cyc max!)
+ERASE_OLD_CHK_HI:
+        LDX OLD_CHK_ROW
+        CPX #$07
+        BCC .EOH_RT
+        CPX #14
+        BCS .EOH_RT
+        JSR SET_LO_PTR
+        LDA OLD_CX,X
+        STA TMP_C
+        SEC
+        SBC ROAD_HW,X
+        STA TMP_L
+        LDA TMP_C
+        CLC
+        ADC ROAD_HW,X
+        STA TMP_R
+        LDA #$55
+        JSR FILL_LO_EVEN
+        LDA OLD_ST,X
+        AND #$01
+        BEQ .EOH_RT
+        LDA TMP_C
+        BMI .EOH_RT
+        CMP #40
+        BCS .EOH_RT
+        TAY
+        LDA #$99
+        STA (SCR_PTR),Y
+.EOH_RT:RTS
+
+; Restore OLD overlays (palms, cars, Ferrari uncovered cols) then draw NEW overlays!
+DRAW_LORES_OVERLAYS:
+        ; Restore old palm positions
+        LDX #$00
+.EOP_LP:STX ROW_I
+        LDA OLD_ST,X
+        AND #$02
+        BEQ .EOP_NX
+        LDA OLD_CX,X
+        SEC
+        SBC ROAD_HW,X
+        SEC
+        SBC #$03
+        STA TMP_OL
+        LDA OLD_CX,X
+        CLC
+        ADC ROAD_HW,X
+        CLC
+        ADC #$03
+        STA TMP_OR
+        LDY TMP_OL
+        JSR RESTORE_LO_CELL
+        LDX ROW_I
+        LDY TMP_OR
+        JSR RESTORE_LO_CELL
+        LDX ROW_I
+        CPX #$05
+        BCC .EOP_NX
+        DEX
+        LDY TMP_OL
+        JSR RESTORE_LO_CELL
+        LDX ROW_I
+        DEX
+        LDY TMP_OR
+        JSR RESTORE_LO_CELL
+.EOP_NX:LDX ROW_I
+        INX
+        CPX #14
+        BNE .EOP_LP
+
+        ; Restore old traffic car cells (2 cars)
+        LDX #$00
+.EOC_LP:STX ROW_I
+        LDA OLD_CROW,X
+        SEC
+        SBC #$06
+        STA TMP_ROW
+        LDA OLD_CW,X
+        STA TMP_W
+        LDA OLD_CX0,X
+        STA TMP_X
+        LDX TMP_W
+.EOC_W: STX TMP_CNT
+        LDX TMP_ROW
+        LDY TMP_X
+        JSR RESTORE_LO_CELL
+        INC TMP_X
+        LDX TMP_CNT
+        DEX
+        BNE .EOC_W
+        LDA TMP_W
+        CMP #$04
+        BNE .EOC_NX
+        LDA TMP_ROW
+        CMP #13
+        BCS .EOC_NX
+        LDX ROW_I
+        LDA OLD_CX0,X
+        STA TMP_X
+        LDX TMP_ROW
+        INX
+        LDY TMP_X
+        JSR RESTORE_LO_CELL
+        LDX TMP_ROW
+        INX
+        LDA TMP_X
+        CLC
+        ADC #$03
+        TAY
+        JSR RESTORE_LO_CELL
+.EOC_NX:LDX ROW_I
+        INX
+        CPX #$02
+        BNE .EOC_LP
+
+        ; Restore ONLY the uncovered columns of OLD_FER_LO if Ferrari moved!
+        LDA #17
+        CLC
+        ADC STEER_VIS
+        STA NEW_FER_X
+        CMP OLD_FER_LO
+        BNE .EOF_GO
+        JMP .DLI_OV_DRAW
+.EOF_GO:
+        BCC .EOF_LEFT
+        ; Moved RIGHT (OLD_FER_LO < NEW_FER_X): restore left uncovered edge!
+        LDX #11
+        LDY OLD_FER_LO
+        INY
+        JSR RESTORE_LO_CELL
+        LDX #12
+        LDY OLD_FER_LO
+        JSR RESTORE_LO_CELL
+        LDX #13
+        LDY OLD_FER_LO
+        JSR RESTORE_LO_CELL
+        ; If jumped by 2 (16 -> 18), also restore OLD_FER_LO+1 on rows 12,13 & +2 on row 11
+        LDA NEW_FER_X
+        SEC
+        SBC OLD_FER_LO
+        CMP #$02
+        BCC .DLI_OV_DRAW
+        LDX #11
+        LDY OLD_FER_LO
+        INY
+        INY
+        JSR RESTORE_LO_CELL
+        LDX #12
+        LDY OLD_FER_LO
+        INY
+        JSR RESTORE_LO_CELL
+        LDX #13
+        LDY OLD_FER_LO
+        INY
+        JSR RESTORE_LO_CELL
+        JMP .DLI_OV_DRAW
+
+.EOF_LEFT:
+        ; Moved LEFT (NEW_FER_X < OLD_FER_LO): restore right uncovered edge!
+        LDX #11
+        LDA OLD_FER_LO
+        CLC
+        ADC #$03
+        TAY
+        JSR RESTORE_LO_CELL
+        LDX #12
+        LDA OLD_FER_LO
+        CLC
+        ADC #$04
+        TAY
+        JSR RESTORE_LO_CELL
+        LDX #13
+        LDA OLD_FER_LO
+        CLC
+        ADC #$04
+        TAY
+        JSR RESTORE_LO_CELL
+        LDA OLD_FER_LO
+        SEC
+        SBC NEW_FER_X
+        CMP #$02
+        BCC .DLI_OV_DRAW
+        LDX #11
+        LDA OLD_FER_LO
+        CLC
+        ADC #$02
+        TAY
+        JSR RESTORE_LO_CELL
+        LDX #12
+        LDA OLD_FER_LO
+        CLC
+        ADC #$03
+        TAY
+        JSR RESTORE_LO_CELL
+        LDX #13
+        LDA OLD_FER_LO
+        CLC
+        ADC #$03
+        TAY
+        JSR RESTORE_LO_CELL
+
+.DLI_OV_DRAW:
+        JSR DRAW_LORES_PALMS
+        JSR DRAW_LORES_CARS
+        JMP DRAW_LORES_FERRARI
+
+DRAW_LORES_PALMS:
+        LDX #$00
+.DLP_LP:STX ROW_I
+        LDA ROAD_ST,X
+        AND #$02
+        BEQ .DLP_NX
+        JSR SET_LO_PTR
+        LDA ROAD_CX,X
+        STA TMP_C
+        SEC
+        SBC ROAD_HW,X
+        SEC
+        SBC #$03
+        STA TMP_L          ; Left palm col
+        LDA TMP_C
+        CLC
+        ADC ROAD_HW,X
+        CLC
+        ADC #$03
+        STA TMP_R          ; Right palm col
+        LDA #$8C
+        CPX #$05
+        BCC .DLP_G
+        LDA #$88
+.DLP_G: STA TMP_COL
+        LDA TMP_L
+        BMI .DLP_R
+        CMP #40
+        BCS .DLP_R
+        TAY
+        LDA TMP_COL
+        STA (SCR_PTR),Y
+        CPX #$05
+        BCC .DLP_R
+        LDA ROW_LO+5,X
+        STA TMP_A
+        LDA ROW_HI+5,X
+        CLC
+        ADC #$04
+        STA TMP_B
+        LDA #$CC
+        STA (TMP_A),Y
+.DLP_R: LDA TMP_R
+        BMI .DLP_NX
+        CMP #40
+        BCS .DLP_NX
+        TAY
+        LDA TMP_COL
+        STA (SCR_PTR),Y
+        CPX #$05
+        BCC .DLP_NX
+        LDA ROW_LO+5,X
+        STA TMP_A
+        LDA ROW_HI+5,X
+        CLC
+        ADC #$04
+        STA TMP_B
+        LDA #$CC
+        STA (TMP_A),Y
+.DLP_NX:LDX ROW_I
+        INX
+        CPX #14
+        BNE .DLP_LP
+        RTS
+
+DRAW_LORES_CARS:
+        LDX #$00
+.DLC_LP:STX ROW_I
+        JSR CALC_CAR_POS
+        LDA TMP_ROW
+        TAY
+        LDA ROW_LO,Y
+        STA SCR_PTR
+        LDA ROW_HI,Y
+        CLC
+        ADC #$04
+        STA SCR_PTR+1
+        LDX ROW_I
+        LDA CAR_CLR,X
+        STA TMP_COL
+        LDX TMP_W
+        LDA TMP_CAR_X
+        STA TMP_X
+.DLC_W: LDA TMP_X
+        BMI .DLC_SK
+        CMP #40
+        BCS .DLC_SK
+        TAY
+        LDA TMP_COL
+        STA (SCR_PTR),Y
+.DLC_SK:INC TMP_X
+        DEX
+        BNE .DLC_W
+        LDA TMP_W
+        CMP #$04
+        BNE .DLC_NX
+        LDA TMP_ROW
+        CMP #19
+        BCS .DLC_NX
+        TAY
+        INY
+        LDA ROW_LO,Y
+        STA SCR_PTR
+        LDA ROW_HI,Y
+        CLC
+        ADC #$04
+        STA SCR_PTR+1
+        LDA TMP_CAR_X
+        BMI .DLC_T2
+        CMP #40
+        BCS .DLC_T2
+        TAY
+        LDA #$00
+        STA (SCR_PTR),Y
+.DLC_T2:LDA TMP_CAR_X
+        CLC
+        ADC #$03
+        BMI .DLC_NX
+        CMP #40
+        BCS .DLC_NX
+        TAY
+        LDA #$00
+        STA (SCR_PTR),Y
+.DLC_NX:LDX ROW_I
+        INX
+        CPX #$02
+        BEQ .DLC_DN
+        JMP .DLC_LP
+.DLC_DN:RTS
+
+DRAW_LORES_FERRARI:
+        LDA #17
+        CLC
+        ADC STEER_VIS
+        STA TMP_X
+        STA OLD_FER_LO     ; Track exact Ferrari X drawn on Lo-Res Page 2!
+
+        ; Row 17: Medium Blue windshield top / Red hood bottom ($16, low-flicker) at x+1..x+3
+        LDY TMP_X
+        INY
+        LDA #$16
+        STA $08D0,Y
+        INY
+        STA $08D0,Y
+        INY
+        STA $08D0,Y
+
+        ; Row 18: Red body ($11) + Yellow taillights ($1D) / Orange brakes ($19) / Crash ($99)
+        LDA CRASH_TMR
+        AND #$02
+        BNE .FER_FL
+        LDA BRAKE_TMR
+        BNE .FER_BK
+        LDA #$1D
+        STA TMP_COL
+        LDA #$11
+        JMP .FER_18
+.FER_BK:LDA #$19
+        STA TMP_COL
+        LDA #$11
+        JMP .FER_18
+.FER_FL:LDA #$99
+        STA TMP_COL
+.FER_18:STA TMP_A
+        LDY TMP_X
+        LDA TMP_COL
+        STA $0950,Y
+        INY
+        LDA TMP_A
+        STA $0950,Y
+        INY
+        STA $0950,Y
+        INY
+        STA $0950,Y
+        INY
+        LDA TMP_COL
+        STA $0950,Y
+
+        ; Row 19: Black rear tires ($00) + Red/DarkGray diffuser ($51)
+        LDY TMP_X
+        LDA #$00
+        STA $09D0,Y
+        INY
+        LDA #$51
+        STA $09D0,Y
+        INY
+        STA $09D0,Y
+        INY
+        STA $09D0,Y
+        INY
+        LDA #$00
+        STA $09D0,Y
+        RTS
+
+SYNC_CHK_BAN_LO:
+        LDA CHK_MSG_TMR
+        BEQ .SBL_0
+        LDA #$01
+.SBL_0: CMP CHK_BAN_LO
+        BEQ .SBL_RT
+        STA CHK_BAN_LO
+        TAX
+        BEQ .SBL_CL
+        LDA #$55
+        BNE .SBL_GO
+.SBL_CL:LDA #$66
+.SBL_GO:LDY #$04
+.SBL_F: STA $0907,Y
+        STA $090C,Y
+        STA $0911,Y
+        STA $0916,Y
+        STA $091B,Y
+        DEY
+        BPL .SBL_F
+.SBL_RT:RTS
+
+DRAW_TEXT_MTNS:
+        LDA BG_OFF
+        CMP LAST_BG_TX
+        BEQ .DTM_RT
+        STA LAST_BG_TX
+        TAX
+        LDY #$00
+.DTM_LP:LDA MTN_TX4,X      ; Doubled 72-byte table: zero wrap math!
+        STA $0600,Y
+        LDA MTN_TX5,X
+        STA $0680,Y
+        INX
+        INY
+        CPY #40
+        BNE .DTM_LP
+.DTM_RT:RTS
+
+; Input: X = start road row, A = end road row (exclusive)
+; Erases OLD road edges/dashes for [X..A-1] and draws NEW road edges/dashes!
+DRAW_TEXT_ROWS:
+        STA ROW_END
+.DTR_LP:STX ROW_I
+        LDA ROW_LO+6,X
+        STA SCR_PTR
+        LDA ROW_HI+6,X
+        STA SCR_PTR+1
+
+        ; Erase OLD road edges & center dash on row X
+        LDA OLD_CX,X
+        STA TMP_OC
+        SEC
+        SBC ROAD_HW,X
+        STA TMP_OL
+        LDA TMP_OC
+        CLC
+        ADC ROAD_HW,X
+        STA TMP_OR
+        LDA #$A0
+        LDY TMP_OL
+        BMI .ET_R
+        CPY #40
+        BCS .ET_R
+        STA (SCR_PTR),Y
+.ET_R:  LDY TMP_OR
+        BMI .ET_C
+        CPY #40
+        BCS .ET_C
+        STA (SCR_PTR),Y
+.ET_C:  LDA OLD_ST,X
+        AND #$01
+        BEQ .ET_CHK
+        LDY TMP_OC
+        BMI .ET_CHK
+        CPY #40
+        BCS .ET_CHK
+        LDA #$A0
+        STA (SCR_PTR),Y
+.ET_CHK:CPX OLD_CHK_ROW
+        BNE .DT_NW
+        ; Erase old Text checkpoint finish line across [TMP_OL..TMP_OR]
+        LDA TMP_OL
+        STA TMP_X
+        LDA TMP_OR
+        STA TMP_Y
+        LDA #$A0
+        JSR FILL_LO_SPAN
+        LDX ROW_I
+
+        ; Draw NEW road edges & center dash on row X
+.DT_NW: LDA ROAD_CX,X
+        STA TMP_C
+        SEC
+        SBC ROAD_HW,X
+        STA TMP_L
+        LDA TMP_C
+        CLC
+        ADC ROAD_HW,X
+        STA TMP_R
+        LDA TMP_L
+        BMI .DT_RE
+        CMP #40
+        BCS .DT_RE
+        TAY
+        LDA #$AF           ; '/'
+        STA (SCR_PTR),Y
+.DT_RE: LDA TMP_R
+        BMI .DT_DSH
+        CMP #40
+        BCS .DT_DSH
+        TAY
+        LDA #$DC           ; '\'
+        STA (SCR_PTR),Y
+.DT_DSH:LDA ROAD_ST,X
+        AND #$01
+        BEQ .DT_CK
+        LDA TMP_C
+        BMI .DT_CK
+        CMP #40
+        BCS .DT_CK
+        TAY
+        LDA #$BA           ; ':' highway center dash (pure Apple ][+/IIe 64-char ASCII!)
+        STA (SCR_PTR),Y
+.DT_CK: LDX ROW_I
+        CPX CHK_ROW
+        BNE .DT_NX
+        ; Draw crisp '==========' checkpoint finish line across road interior!
+        LDA TMP_L
+        CLC
+        ADC #$01
+        STA TMP_X
+        LDA TMP_R
+        SEC
+        SBC #$01
+        STA TMP_Y
+        LDA #$BD           ; '=' finish line bar
+        JSR FILL_LO_SPAN
+
+.DT_NX: LDX ROW_I
+        INX
+        CPX ROW_END
+        BEQ .DTR_RT
+        JMP .DTR_LP
+.DTR_RT:RTS
+
+; Helper: Redraw single text road row X (edges '/' '\' and dash '|') using NEW geometry
+REDRAW_TEXT_ROW1:
+        STX TMP_CNT
+        LDA ROW_LO+6,X
+        STA SCR_PTR
+        LDA ROW_HI+6,X
+        STA SCR_PTR+1
+        LDA ROAD_CX,X
+        STA TMP_C
+        SEC
+        SBC ROAD_HW,X
+        STA TMP_L
+        LDA TMP_C
+        CLC
+        ADC ROAD_HW,X
+        STA TMP_R
+        LDA TMP_L
+        BMI .R1_R
+        CMP #40
+        BCS .R1_R
+        TAY
+        LDA #$AF
+        STA (SCR_PTR),Y
+.R1_R:  LDA TMP_R
+        BMI .R1_D
+        CMP #40
+        BCS .R1_D
+        TAY
+        LDA #$DC
+        STA (SCR_PTR),Y
+.R1_D:  LDA ROAD_ST,X
+        AND #$01
+        BEQ .R1_CK
+        LDA TMP_C
+        BMI .R1_CK
+        CMP #40
+        BCS .R1_CK
+        TAY
+        LDA #$BA           ; ':' highway center dash (Apple ][+ safe!)
+        STA (SCR_PTR),Y
+.R1_CK: LDX TMP_CNT
+        CPX CHK_ROW
+        BNE .R1_E
+        LDA TMP_L
+        CLC
+        ADC #$01
+        STA TMP_X
+        LDA TMP_R
+        SEC
+        SBC #$01
+        STA TMP_Y
+        LDA #$BD           ; Heal '=' checkpoint line after car/Ferrari passes over!
+        JSR FILL_LO_SPAN
+.R1_E:  LDX TMP_CNT
+        RTS
+
+; --- Upper-Sky Checkpoint Banner Sync (Row 2: $0900 Lo-Res, $0500 Text) ---
+SYNC_CHK_BAN_TX:
+        LDA CHK_MSG_TMR
+        BEQ .SBT_0
+        LDA #$01
+.SBT_0: CMP CHK_BAN_TX
+        BEQ .SBT_RT
+        STA CHK_BAN_TX
+        TAX
+        BEQ .SBT_CL
+        LDY #22
+.SBT_D: LDA CHK_BAN_STR,Y
+        STA $0500+8,Y
+        DEY
+        BPL .SBT_D
+        RTS
+.SBT_CL:LDA #$A0
+        LDY #22
+.SBT_C: STA $0500+8,Y
+        DEY
+        BPL .SBT_C
+.SBT_RT:RTS
+
+; Erase old palms, old cars, and old Ferrari on Text Page 1 (called in Phase 3 right before redraw!)
+ERASE_TEXT_OVERLAYS:
+        ; Erase OLD palms across all 14 rows (and heal top-half road rows if < 6)
+        LDX #$00
+.ETP_LP:STX ROW_I
+        LDA OLD_ST,X
+        AND #$02
+        BEQ .ETP_NX
+        LDA ROW_LO+6,X
+        STA SCR_PTR
+        LDA ROW_HI+6,X
+        STA SCR_PTR+1
+        LDA OLD_CX,X
+        STA TMP_OC
+        SEC
+        SBC ROAD_HW,X
+        SEC
+        SBC #$03
+        BMI .ETP_R
+        CMP #40
+        BCS .ETP_R
+        TAY
+        LDA #$A0
+        STA (SCR_PTR),Y
+        CPX #$05
+        BCC .ETP_R
+        LDA ROW_LO+5,X
+        STA TMP_A
+        LDA ROW_HI+5,X
+        STA TMP_B
+        LDA #$A0
+        STA (TMP_A),Y
+.ETP_R: LDA TMP_OC
+        CLC
+        ADC ROAD_HW,X
+        CLC
+        ADC #$03
+        BMI .ETP_HL
+        CMP #40
+        BCS .ETP_HL
+        TAY
+        LDA #$A0
+        STA (SCR_PTR),Y
+        CPX #$05
+        BCC .ETP_HL
+        LDA ROW_LO+5,X
+        STA TMP_A
+        LDA ROW_HI+5,X
+        STA TMP_B
+        LDA #$A0
+        STA (TMP_A),Y
+.ETP_HL:; Heal road row X (and X-1 if X >= 5) after erasing old palm/canopy!
+        LDX ROW_I
+        JSR REDRAW_TEXT_ROW1
+        LDX ROW_I
+        CPX #$05
+        BCC .ETP_NX
+        DEX
+        JSR REDRAW_TEXT_ROW1
+.ETP_NX:LDX ROW_I
+        INX
+        CPX #14
+        BEQ .ETP_DN
+        JMP .ETP_LP
+.ETP_DN:
+
+        ; Erase OLD 2 traffic cars on Text Page 1 and heal their road rows!
+        LDX #$00
+.ETC_LP:STX ROW_I
+        LDA OLD_CROW,X
+        TAY
+        LDA ROW_LO,Y
+        STA SCR_PTR
+        LDA ROW_HI,Y
+        STA SCR_PTR+1
+        LDA OLD_CX0,X
+        STA TMP_X
+        LDA OLD_CW,X
+        TAX
+        LDA #$A0
+.ETC_W: LDY TMP_X
+        BMI .ETC_S
+        CPY #40
+        BCS .ETC_S
+        STA (SCR_PTR),Y
+.ETC_S: INC TMP_X
+        DEX
+        BNE .ETC_W
+        LDX ROW_I
+        LDA OLD_CROW,X
+        SEC
+        SBC #$06
+        TAX
+        JSR REDRAW_TEXT_ROW1
+        LDX ROW_I
+        INX
+        CPX #$02
+        BNE .ETC_LP
+
+        ; Erase OLD Ferrari on Text Page 1 and heal rows 11..13!
+        LDY OLD_FER_TX
+        LDA #$A0
+        LDX #$05
+.ETF_LP:STA $04D0,Y
+        STA $0550,Y
+        STA $05D0,Y
+        INY
+        DEX
+        BNE .ETF_LP
+        LDX #11
+        JSR REDRAW_TEXT_ROW1
+        LDX #12
+        JSR REDRAW_TEXT_ROW1
+        LDX #13
+        JSR REDRAW_TEXT_ROW1
+        RTS
+
+; Draw new palms, cars, Ferrari on Text Page 1 (called in Phase 3 AFTER all 14 rows!)
+DRAW_TEXT_OVERLAYS:
+        ; Draw NEW palms across all 14 rows
+.DT_PALMS:
+        LDX #$00
+.DTP_LP:STX ROW_I
+        LDA ROAD_ST,X
+        AND #$02
+        BEQ .DTP_NX
+        LDA ROW_LO+6,X
+        STA SCR_PTR
+        LDA ROW_HI+6,X
+        STA SCR_PTR+1
+        LDA ROAD_CX,X
+        STA TMP_C
+        LDA #$D9           ; 'Y' far palm
+        CPX #$05
+        BCC .DTP_G
+        LDA #$C9           ; 'I' close palm trunk (Apple ][+ safe!)
+.DTP_G: STA TMP_COL
+        LDA TMP_C
+        SEC
+        SBC ROAD_HW,X
+        SEC
+        SBC #$03
+        BMI .DTP_R
+        CMP #40
+        BCS .DTP_R
+        TAY
+        LDA TMP_COL
+        STA (SCR_PTR),Y
+        CPX #$05
+        BCC .DTP_R
+        LDA ROW_LO+5,X
+        STA TMP_A
+        LDA ROW_HI+5,X
+        STA TMP_B
+        LDA #$D9
+        STA (TMP_A),Y
+.DTP_R: LDA TMP_C
+        CLC
+        ADC ROAD_HW,X
+        CLC
+        ADC #$03
+        BMI .DTP_NX
+        CMP #40
+        BCS .DTP_NX
+        TAY
+        LDA TMP_COL
+        STA (SCR_PTR),Y
+        CPX #$05
+        BCC .DTP_NX
+        LDA ROW_LO+5,X
+        STA TMP_A
+        LDA ROW_HI+5,X
+        STA TMP_B
+        LDA #$D9
+        STA (TMP_A),Y
+.DTP_NX:LDX ROW_I
+        INX
+        CPX #14
+        BNE .DTP_LP
+
+        ; Draw 2 Traffic Cars on Text Page 1
+        LDX #$00
+.DTC_LP:STX ROW_I
+        JSR CALC_CAR_POS
+        LDA TMP_ROW
+        TAY
+        LDA ROW_LO,Y
+        STA SCR_PTR
+        LDA ROW_HI,Y
+        STA SCR_PTR+1
+        LDA TMP_W
+        CMP #$04
+        BEQ .DTC_W4
+        CMP #$02
+        BEQ .DTC_W2
+        LDA TMP_CAR_X
+        BMI .DTC_NX
+        CMP #40
+        BCS .DTC_NX
+        TAY
+        LDA #$BD           ; '='
+        STA (SCR_PTR),Y
+        JMP .DTC_NX
+.DTC_W2:LDA TMP_CAR_X
+        BMI .DTC_2R
+        CMP #40
+        BCS .DTC_2R
+        TAY
+        LDA #$DB           ; '['
+        STA (SCR_PTR),Y
+.DTC_2R:LDA TMP_CAR_X
+        CLC
+        ADC #$01
+        BMI .DTC_NX
+        CMP #40
+        BCS .DTC_NX
+        TAY
+        LDA #$DD           ; ']'
+        STA (SCR_PTR),Y
+        JMP .DTC_NX
+.DTC_W4:LDX #$00
+        LDA TMP_CAR_X
+        STA TMP_X
+.DTC_4L:LDA TMP_X
+        BMI .DTC_4S
+        CMP #40
+        BCS .DTC_4S
+        TAY
+        LDA CAR_TXT4,X
+        STA (SCR_PTR),Y
+.DTC_4S:INC TMP_X
+        INX
+        CPX #$04
+        BNE .DTC_4L
+.DTC_NX:LDX ROW_I
+        INX
+        CPX #$02
+        BEQ .DT_FER
+        JMP .DTC_LP
+
+        ; Draw Crisp Ferrari Silhouette on Text Page 1 (Rows 17, 18, 19)
+.DT_FER:LDA #17
+        CLC
+        ADC STEER_VIS
+        STA TMP_X
+        STA OLD_FER_TX     ; Track exact Ferrari X drawn on Text Page 1!
+
+        LDY TMP_X
+        INY
+        LDA #$AF           ; '/'
+        STA $04D0,Y
+        INY
+        LDA #$BD           ; '='
+        STA $04D0,Y
+        INY
+        LDA #$DC           ; '\'
+        STA $04D0,Y
+
+        LDY TMP_X
+        LDX #$00
+.FT18:  LDA FER_R18,X
+        STA $0550,Y
+        INY
+        INX
+        CPX #$05
+        BNE .FT18
+
+        LDY TMP_X
+        LDX #$00
+.FT19:  LDA FER_R19,X
+        STA $05D0,Y
+        INY
+        INX
+        CPX #$05
+        BNE .FT19
+        RTS
+
+; Initial full text draw (called once in NEW_GAME)
+DRAW_TEXT_FULL:
+        JSR DRAW_TEXT_MTNS
+        LDX #$00
+        LDA #14
+        JSR DRAW_TEXT_ROWS
+        JMP DRAW_TEXT_OVERLAYS
+
+; ============================================================================
+; 9. TRAFFIC CAR PROJECTION, HUD STATS & VBL-SAFE SOUND EFFECTS
+; ============================================================================
+
+CALC_CAR_POS:
+        LDA CAR_Z,X
+        TAY
+        CLC
+        ADC #$06
+        STA TMP_ROW
+
+        CPY #$04
+        BCC .CC_W1
+        CPY #$09
+        BCC .CC_W2
+        LDA #$04
+        JMP .CC_WST
+.CC_W1: LDA #$01
+        JMP .CC_WST
+.CC_W2: LDA #$02
+.CC_WST:STA TMP_W
+
+        LDA ROAD_HW,Y
+        LSR A
+        STA TMP_A
+        LDA ROAD_CX,Y
+        STA TMP_B
+        LDA CAR_LANE,X
+        BEQ .CC_SKIP
+        BMI .CC_LEFT
+        LDA TMP_B
+        CLC
+        ADC TMP_A
+        JMP .CC_ADJ
+.CC_LEFT:
+        LDA TMP_B
+        SEC
+        SBC TMP_A
+.CC_ADJ:STA TMP_B
+.CC_SKIP:
+        LDA TMP_W
+        LSR A
+        STA TMP_A
+        LDA TMP_B
+        SEC
+        SBC TMP_A
+        STA TMP_CAR_X
+        RTS
+
+DRAW_HUD_STATS:
+        LDA SPEED
+        LDY #$00
+.SPD_H: CMP #100
+        BCC .SPD_T
+        SEC
+        SBC #100
+        INY
+        BNE .SPD_H
+.SPD_T: PHA
+        TYA
+        ORA #$B0
+        STA $06D0+5
+        STA $0AD0+5
+        PLA
+        LDY #$00
+.SPD_TL:CMP #10
+        BCC .SPD_O
+        SEC
+        SBC #10
+        INY
+        BNE .SPD_TL
+.SPD_O: PHA
+        TYA
+        ORA #$B0
+        STA $06D0+6
+        STA $0AD0+6
+        PLA
+        ORA #$B0
+        STA $06D0+7
+        STA $0AD0+7
+
+        LDX #20
+        LDA TIME_BCD
+        JSR PUT_BCD2
+
+        LDX #31
+        LDA SCORE_HI
+        JSR PUT_BCD2
+        LDA SCORE_MID
+        JSR PUT_BCD2
+        LDA SCORE_LO
+        JSR PUT_BCD2
+
+        LDA STAGE_BCD
+        PHA
+        LSR A
+        LSR A
+        LSR A
+        LSR A
+        ORA #$B0
+        STA $07D0+7
+        STA $0BD0+7
+        PLA
+        AND #$0F
+        ORA #$B0
+        STA $07D0+8
+        STA $0BD0+8
+
+        ; Show active control mode (KEY/JOY at cols 21..23) & sound (SND/OFF at cols 28..30)
+        LDA JOY_MODE
+        BNE .HUD_JOY
+        LDA #$CB           ; 'K'
+        STA $0750+21
+        STA $0B50+21
+        LDA #$C5           ; 'E'
+        STA $0750+22
+        STA $0B50+22
+        LDA #$D9           ; 'Y'
+        STA $0750+23
+        STA $0B50+23
+        JMP .HUD_SND
+.HUD_JOY:
+        LDA #$CA           ; 'J'
+        STA $0750+21
+        STA $0B50+21
+        LDA #$CF           ; 'O'
+        STA $0750+22
+        STA $0B50+22
+        LDA #$D9           ; 'Y'
+        STA $0750+23
+        STA $0B50+23
+.HUD_SND:
+        LDA MUTE_FLG
+        BNE .HUD_OFF
+        LDA #$D3           ; 'S'
+        STA $0750+28
+        STA $0B50+28
+        LDA #$CE           ; 'N'
+        STA $0750+29
+        STA $0B50+29
+        LDA #$C4           ; 'D'
+        STA $0750+30
+        STA $0B50+30
+        RTS
+.HUD_OFF:
+        LDA #$CF           ; 'O'
+        STA $0750+28
+        STA $0B50+28
+        LDA #$C6           ; 'F'
+        STA $0750+29
+        STA $0B50+29
+        STA $0750+30
+        STA $0B50+30
+        RTS
+
+PUT_BCD2:
+        PHA
+        LSR A
+        LSR A
+        LSR A
+        LSR A
+        ORA #$B0
+        STA $06D0,X
+        STA $0AD0,X
+        INX
+        PLA
+        AND #$0F
+        ORA #$B0
+        STA $06D0,X
+        STA $0AD0,X
+        INX
+        RTS
+
+; ============================================================================
+; VSYNC-SAFE MULTI-FRAME AUDIO ENGINE (Runs ONLY on Odd Phases 1 & 3! <1,450 cyc max!)
+; Priority: 1) Crash LFSR noise  2) 4-note Checkpoint jingle  3) Brake tire squeal
+;           4) Off-road gravel rumble  5) Speed-pitched Ferrari engine rev!
+; ============================================================================
+PLAY_AUDIO:
+        LDA MUTE_FLG
+        BEQ .PA_ON
+        LDA #$00           ; Clear queued SFX while muted so unmuting stays clean!
+        STA CRASH_SFX
+        STA CHK_SFX
+        RTS
+.PA_ON: LDA GS_COPY
+        BEQ .PA_DSP
+        LDA GS_CYAREG      ; ROM 01 IIgs in 2.8 MHz Fast: drop to 1.023 MHz for authentic audio pitch!
+        AND #$7F
+        STA GS_CYAREG
+        JSR .PA_DSP
+        LDA GS_CYAREG      ; Restore 2.8 MHz Fast on ROM 01 IIgs
+        ORA #$80
+        STA GS_CYAREG
+        RTS
+.PA_DSP:LDA CRASH_SFX
+        BNE PLAY_CRASH_BURST
+        LDA CHK_SFX
+        BNE PLAY_CHK_NOTE
+        LDA BRAKE_TMR
+        BEQ .PA_OFF
+        LDA SPEED
+        CMP #30
+        BCS PLAY_BRAKE_SQUEAL
+.PA_OFF:LDA OFFROAD_FLG
+        BEQ .PA_ENG
+        LDA SPEED
+        CMP #12
+        BCS PLAY_GRAVEL
+.PA_ENG:LDA SPEED
+        BEQ .PA_RET
+        JMP PLAY_ENGINE
+.PA_RET:RTS
+
+; 1) Crunchy randomized LFSR white-noise crash burst (~1,100 cyc max!)
+PLAY_CRASH_BURST:
+        DEC CRASH_SFX
+        LDX #$08           ; 8 crunch toggles per burst
+.PCB_L: JSR NEXT_RNG
+        LDA SPKR
+        LDA RNG_SEED
+        AND #$17           ; 0..23
+        CLC
+        ADC #$08           ; 8..31 randomized low-mid crunch delay
+        TAY
+.PCB_D: DEY
+        BNE .PCB_D
+        DEX
+        BNE .PCB_L
+        RTS
+
+; 2) 4-note ascending OutRun checkpoint fanfare (~1,150 cyc max!)
+PLAY_CHK_NOTE:
+        DEC CHK_SFX
+        LDX CHK_SFX        ; 3, 2, 1, 0 -> ascending pitch table!
+        LDA CHK_NOTES,X
+        STA AUD_TMP
+        LDX #$0E           ; 14 crisp square-wave cycles per note
+.PCN_L: LDA SPKR
+        LDY AUD_TMP
+.PCN_D: DEY
+        BNE .PCN_D
+        DEX
+        BNE .PCN_L
+        RTS
+
+; 3) High-pitched brake / tire screech (~700 cyc max!)
+PLAY_BRAKE_SQUEAL:
+        LDX #$0E
+.PBS_L: LDA SPKR
+        TXA
+        AND #$03
+        CLC
+        ADC #$07           ; Fast warbling high squeal (period 7..10)
+        TAY
+.PBS_D: DEY
+        BNE .PBS_D
+        DEX
+        BNE .PBS_L
+        RTS
+
+; 4) Gritty off-road gravel rumble (~950 cyc max!)
+PLAY_GRAVEL:
+        LDX #$06
+.PGR_L: JSR NEXT_RNG
+        LDA SPKR
+        LDA RNG_SEED
+        AND #$0F
+        CLC
+        ADC #$14           ; Low rough rattle (period 20..35)
+        TAY
+.PGR_D: DEY
+        BNE .PGR_D
+        DEX
+        BNE .PGR_L
+        RTS
+
+; 5) Continuous Ferrari engine purr: constant-energy sweet-spot pitch (957 Hz -> 3,986 Hz)!
+;    Stays well below the Apple II speaker cone & IIgs low-pass cutoff at 180 MPH (no high-speed
+;    fade-out!) and uses always-even click counts (2/4/6) for ~0.8-1.05ms burst energy (<=1,092 cyc!).
+PLAY_ENGINE:
+        ; Period = 58 - (SPEED >> 2) -> 58 (idle 957 Hz) down to 13 (180 MPH 3,986 Hz!)
+        LDA SPEED
+        LSR A
+        LSR A              ; 0..45
+        STA AUD_TMP
+        LDA #58
+        SEC
+        SBC AUD_TMP        ; 13..58
+        STA AUD_TMP
+        ; Scale even click count inversely with period to keep constant loudness across 1..180 MPH!
+        LDX #$02           ; 2 clicks for 1..123 MPH (526..1,066 cyc)
+        CMP #28
+        BCS .PEN_L
+        LDX #$04           ; 4 clicks for 124..155 MPH (764..1,016 cyc)
+        CMP #20
+        BCS .PEN_L
+        LDX #$06           ; 6 clicks for 156..180 MPH (768..1,092 cyc)
+.PEN_L: LDA SPKR
+        LDY AUD_TMP
+.PEN_D: NOP                ; 9-cycle inner delay -> rich low-mid Ferrari V12 tone!
+        NOP
+        DEY
+        BNE .PEN_D
+        DEX
+        BNE .PEN_L
+        RTS
+
+; ============================================================================
+; 9b. APPLE IIgs ROM 01/00 BANK $E0 LO-RES PAGE 2 SYNC (65816 Long Stores!)
+; Only executed when GS_COPY != 0 (ROM 01/00 lacks HW $0800-$0BFF shadowing).
+; Copies all 960 visible Lo-Res Page 2 bytes (skipping screen holes) into Bank $E0!
+; ============================================================================
+GS_COPY_ALL:
+        LDA GS_COPY
+        BEQ .GCA_RT
+        JSR GS_COPY_LO
+        JMP GS_COPY_HI
+.GCA_RT:RTS
+
+GS_COPY_LO:
+        LDX #119
+.GCL_L: LDA $0800,X
+        DFB $9F,$00,$08,$E0 ; 65816: STA $E00800,X
+        LDA $0880,X
+        DFB $9F,$80,$08,$E0 ; 65816: STA $E00880,X
+        LDA $0900,X
+        DFB $9F,$00,$09,$E0 ; 65816: STA $E00900,X
+        LDA $0980,X
+        DFB $9F,$80,$09,$E0 ; 65816: STA $E00980,X
+        DEX
+        BPL .GCL_L
+        RTS
+
+GS_COPY_HI:
+        LDX #119
+.GCH_L: LDA $0A00,X
+        DFB $9F,$00,$0A,$E0 ; 65816: STA $E00A00,X
+        LDA $0A80,X
+        DFB $9F,$80,$0A,$E0 ; 65816: STA $E00A80,X
+        LDA $0B00,X
+        DFB $9F,$00,$0B,$E0 ; 65816: STA $E00B00,X
+        LDA $0B80,X
+        DFB $9F,$80,$0B,$E0 ; 65816: STA $E00B80,X
+        DEX
+        BPL .GCH_L
+        RTS
+
+GS_COPY:    DFB $00        ; 1 = ROM 01/00 IIgs (no HW P2 shadow -> sync to Bank $E0!)
+GS_OLD_SH:  DFB $00        ; Saved original $C035 SHADOW register
+GS_OLD_CY:  DFB $00        ; Saved original $C036 CYAREG speed register
+GS_OLD_NV:  DFB $00        ; Saved original $C029 NEWVIDEO register
+PB0_HOLD:   DFB $00        ; Continuous PB0 hold counter (debounces emulator Alt+Tab / Open-Apple!)
+
+; Save & restore all 64 bytes of Page 1 screen holes ($0478, $04F8, ..., $07F8)
+SAVE_P1_HOLES:
+        LDA #$78
+        STA SCR_PTR
+        LDA #$04
+        STA SCR_PTR+1
+        LDX #$00
+.SPH_B: LDY #$00
+.SPH_L: LDA (SCR_PTR),Y
+        STA SAVED_HOLES,X
+        INX
+        INY
+        CPY #$08
+        BNE .SPH_L
+        CLC
+        LDA SCR_PTR
+        ADC #$80
+        STA SCR_PTR
+        BCC .SPH_N
+        INC SCR_PTR+1
+.SPH_N: CPX #64
+        BNE .SPH_B
+        RTS
+
+RESTORE_P1_HOLES:
+        LDA #$78
+        STA SCR_PTR
+        LDA #$04
+        STA SCR_PTR+1
+        LDX #$00
+.RPH_B: LDY #$00
+.RPH_L: LDA SAVED_HOLES,X
+        STA (SCR_PTR),Y
+        INX
+        INY
+        CPY #$08
+        BNE .RPH_L
+        CLC
+        LDA SCR_PTR
+        ADC #$80
+        STA SCR_PTR
+        BCC .RPH_N
+        INC SCR_PTR+1
+.RPH_N: CPX #64
+        BNE .RPH_B
+        RTS
+
+SAVED_HOLES:
+        DFB $00,$00,$00,$00,$00,$00,$00,$00
+        DFB $00,$00,$00,$00,$00,$00,$00,$00
+        DFB $00,$00,$00,$00,$00,$00,$00,$00
+        DFB $00,$00,$00,$00,$00,$00,$00,$00
+        DFB $00,$00,$00,$00,$00,$00,$00,$00
+        DFB $00,$00,$00,$00,$00,$00,$00,$00
+        DFB $00,$00,$00,$00,$00,$00,$00,$00
+        DFB $00,$00,$00,$00,$00,$00,$00,$00
+
+; ============================================================================
+; 10. LOOKUP TABLES & TRACK COURSE
+; ============================================================================
+ROW_LO:
+        DFB $00,$80,$00,$80,$00,$80,$00,$80
+        DFB $28,$A8,$28,$A8,$28,$A8,$28,$A8
+        DFB $50,$D0,$50,$D0,$50,$D0,$50,$D0
+
+ROW_HI:
+        DFB $04,$04,$05,$05,$06,$06,$07,$07
+        DFB $04,$04,$05,$05,$06,$06,$07,$07
+        DFB $04,$04,$05,$05,$06,$06,$07,$07
+; Pre-offset Page 2 high bytes for road rows 0..13 (screen rows 6..19 = ROW_HI+6 + $04)
+ROW_HI_P2:
+        DFB $0B,$0B,$08,$08,$09,$09,$0A,$0A
+        DFB $0B,$0B,$08,$08,$09,$09
+
+SKY_CLR: DFB $22,$22,$66,$66
+ROAD_HW: DFB  3,  4,  5,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15
+PERSP_Z: DFB 64, 43, 32, 26, 21, 18, 16, 14, 13, 12, 11, 10,  9,  8
+
+TRACK_CURVE:
+        DFB $00,$02,$04,$00,$FE,$FC,$00,$03
+        DFB $FD,$05,$00,$FB,$02,$FE,$04,$00
+
+LANE_CHOICES: DFB $FF,$00,$01,$FF
+CAR_COLORS:   DFB $66,$99,$33,$CC
+CAR_TXT4:     DFB $DB,$BD,$BD,$DD
+FER_R18:      DFB $DB,$CF,$BD,$CF,$DD
+FER_R19:      DFB $A3,$BD,$BD,$BD,$A3
+
+; Doubled 72-byte (32+32+8) parallax mountain tables (dimmed $66 sky / $36 peaks, 50% max luma!)
+MTN_LO4:
+        DFB $66,$66,$36,$33,$36,$66,$66,$66,$66,$36,$33,$33,$36,$66,$66,$66
+        DFB $66,$66,$66,$36,$33,$36,$66,$66,$36,$33,$33,$36,$66,$66,$66,$66
+        DFB $66,$66,$36,$33,$36,$66,$66,$66,$66,$36,$33,$33,$36,$66,$66,$66
+        DFB $66,$66,$66,$36,$33,$36,$66,$66,$36,$33,$33,$36,$66,$66,$66,$66
+        DFB $66,$66,$36,$33,$36,$66,$66,$66
+MTN_LO5:
+        DFB $43,$33,$33,$33,$33,$43,$44,$43,$33,$33,$33,$33,$33,$43,$44,$44
+        DFB $44,$43,$33,$33,$33,$33,$43,$33,$33,$33,$33,$33,$43,$44,$44,$44
+        DFB $43,$33,$33,$33,$33,$43,$44,$43,$33,$33,$33,$33,$33,$43,$44,$44
+        DFB $44,$43,$33,$33,$33,$33,$43,$33,$33,$33,$33,$33,$43,$44,$44,$44
+        DFB $43,$33,$33,$33,$33,$43,$44,$43
+MTN_TX4:
+        DFB $A0,$A0,$AF,$DE,$DC,$A0,$A0,$A0,$A0,$AF,$DE,$DE,$DC,$A0,$A0,$A0
+        DFB $A0,$A0,$A0,$AF,$DE,$DC,$A0,$A0,$AF,$DE,$DE,$DC,$A0,$A0,$A0,$A0
+        DFB $A0,$A0,$AF,$DE,$DC,$A0,$A0,$A0,$A0,$AF,$DE,$DE,$DC,$A0,$A0,$A0
+        DFB $A0,$A0,$A0,$AF,$DE,$DC,$A0,$A0,$AF,$DE,$DE,$DC,$A0,$A0,$A0,$A0
+        DFB $A0,$A0,$AF,$DE,$DC,$A0,$A0,$A0
+MTN_TX5:
+        DFB $A0,$AF,$A0,$A0,$A0,$DC,$A0,$AF,$A0,$A0,$A0,$A0,$A0,$DC,$A0,$A0
+        DFB $A0,$AF,$A0,$A0,$A0,$A0,$DC,$AF,$A0,$A0,$A0,$A0,$A0,$DC,$A0,$A0
+        DFB $A0,$AF,$A0,$A0,$A0,$DC,$A0,$AF,$A0,$A0,$A0,$A0,$A0,$DC,$A0,$A0
+        DFB $A0,$AF,$A0,$A0,$A0,$A0,$DC,$AF,$A0,$A0,$A0,$A0,$A0,$DC,$A0,$A0
+        DFB $A0,$AF,$A0,$A0,$A0,$DC,$A0,$AF
+
+; Ascending 4-note Checkpoint Fanfare periods (index 3 -> 0: C -> E -> G -> high C!)
+CHK_NOTES:    DFB $0A,$0D,$10,$14
+
+; Startup Hybrid Title Plaque Strings (24 chars each, cols 8..31 on rows 8..13)
+TT_STR_LO:    DFB <TT_T0,<TT_T1,<TT_T2,<TT_T3,<TT_T4,<TT_T5
+TT_STR_HI:    DFB >TT_T0,>TT_T1,>TT_T2,>TT_T3,>TT_T4,>TT_T5
+TT_T0:        ASC "+----------------------+"
+TT_T1:        ASC ":     OUTRUN  60HZ     :"
+TT_T2:        ASC ":                      :"
+TT_T3:        ASC ": PRESS SPACE TO BEGIN :"
+TT_T4:        ASC ":   OR JOY BUTTON 0    :"
+TT_T5:        ASC "+----------------------+"
+
+; Centered Hybrid Game Over Plaque Strings (24 chars each, cols 8..31 on rows 8..14)
+GO_STR_LO:    DFB <GO_T0,<GO_T1,<GO_T2,<GO_T3,<GO_T4,<GO_T5,<GO_T6
+GO_STR_HI:    DFB >GO_T0,>GO_T1,>GO_T2,>GO_T3,>GO_T4,>GO_T5,>GO_T6
+GO_T0:        ASC "+----------------------+"
+GO_T1:        ASC ":      GAME  OVER      :"
+GO_T2:        ASC ":                      :"
+GO_T3:        ASC ":    SCORE: 000000     :"
+GO_T4:        ASC ":    STAGE: 01         :"
+GO_T5:        ASC ":  SPC:AGAIN   Q:QUIT  :"
+GO_T6:        ASC "+----------------------+"
+
+CHK_BAN_STR:  ASC "* CHECKPOINT! +16 SEC *"
+
+; First-boot VBL Sync Diagnostic Strings (40 chars each, Text Page 1 Rows 10..12)
+VBL_MSG0:   ASC "        CHECKING VBLANK SYNC...         "
+VBL_MSG1:   ASC "  IF HUNG HERE, VBLANK IS NOT WORKING   "
+VBL_MSG2:   ASC "     ON THIS COMPUTER OR EMULATOR.      "
+
+HUD_L0:     ASC "----------------------------------------"
+HUD_L1:     ASC " SPD:000 MPH   TIME:28   SCORE:000000   "
+HUD_L2:     ASC " A/D:STR  W/S:GAS  P:KEY  M:SND  Q:QUIT "
+HUD_L3:     ASC " STAGE 01: COCONUT BEACH      V:LO/HI   "
+
+; Live mode change handler: rebuilds newly-active buffer(s) + updates HUD badge!
+SYNC_MODE_CHANGE:
+        LDA #$00
+        STA MODE_DIRTY
+        JSR DRAW_MODE_BADGE
+        LDA VIDEO_MODE
+        BEQ .SMC_T         ; 0 = TEXT
+        CMP #$01
+        BEQ .SMC_L         ; 1 = LORES
+        CMP #$02
+        BEQ .SMC_H         ; 2 = HIRES
+        CMP #$03
+        BEQ .SMC_LT        ; 3 = TXT/LO
+        CMP #$04
+        BEQ .SMC_TH        ; 4 = TXT/HI
+        ; 5 = LO/HI, 6 = LH/HI: rebuild BOTH Lo-Res P2 and HGR1 (eliminates stale cruft!)
+        JSR .SMC_L
+.SMC_H: LDA #$FF
+        STA H_LAST_BG
+        JMP INIT_HGR1_FULL
+.SMC_LT:JSR .SMC_L
+.SMC_T: JSR CLEAR_TEXT_P1
+        LDA #$FF
+        STA LAST_BG_TX
+        STA CHK_BAN_TX
+        JMP DRAW_TEXT_FULL
+.SMC_TH:JSR .SMC_T
+        JMP .SMC_H
+.SMC_L: LDA #$FF
+        STA LAST_BG_LO
+        STA CHK_BAN_LO
+        JMP INIT_LORES_FULL
+
+; Clear visible Text Page 1 playfield (rows 0..19, cols 0..39) to $A0 space; preserves HUD & screen holes!
+CLEAR_TEXT_P1:
+        LDX #$00
+.CTP_R: LDA ROW_LO,X
+        STA SCR_PTR
+        LDA ROW_HI,X
+        STA SCR_PTR+1
+        LDA #$A0
+        LDY #39
+.CTP_C: STA (SCR_PTR),Y
+        DEY
+        BPL .CTP_C
+        INX
+        CPX #20
+        BNE .CTP_R
+        RTS
+
+; Draw 6-char active mode badge ("TEXT  ", "LORES ", "HIRES ", "TXT/LO", "TXT/HI", "LO/HI ", "LH/HI ") at row 23 cols 32..37
+DRAW_MODE_BADGE:
+        LDA VIDEO_MODE
+        ASL A
+        STA TMP_A
+        ASL A
+        CLC
+        ADC TMP_A          ; X = VIDEO_MODE * 6
+        TAX
+        LDY #$00
+.DMB_L: LDA MODE_NAMES,X
+        STA $07D0+32,Y
+        STA $0BD0+32,Y
+        INX
+        INY
+        CPY #$06
+        BNE .DMB_L
+        RTS
+
+MODE_NAMES:
+        ASC "TEXT  LORES HIRES TXT/LOTXT/HILO/HI LH/HI "
+HUD_TIMEUP: ASC "   TIME UP!   SPC:PLAY AGAIN   Q:QUIT   "
+
+; ============================================================================
+; 10. HI-RES PAGE 1 ($2000-$3FFF) LUMINANCE-MATCHED RENDERER (OUTRUN_LH!)
+; ============================================================================
+; Continuous NTSC colorburst on even frames — eliminates KEEPALIVE_COLORBURST
+; AND replaces high-contrast color <-> black flicker with color <-> color!
+;   Sky (rows 0..3):     HGR Blue ($D5, $AA)
+;   Mtns (rows 4..5):    HGR Violet/Blue silhouette ($55, $2A / $D5, $AA)
+;   Ground even stripe:  HGR Green ($2A, $55)   [matches Lo-Res $44]
+;   Ground odd stripe:   HGR Orange ($AA, $D5)  [matches Lo-Res $88]
+;   Road asphalt:        Checkerboard Violet/Green ($55,$2A / $2A,$55) -> dim grey!
+;   Curbs:               Green/White (even) & Orange (odd)
+;   Center dash:         White ($FF, $FF) on odd stripe rows
+;   Cars / Ferrari:      Solid Orange / Blue / White with black tires
+; ============================================================================
+
+; Set H_P0..H_P7 to scanlines 0..7 of text row X (0..19) on HGR1 ($2000-$3FFF)
+H_SET_PTRS:
+        LDA ROW_LO,X
+        STA H_P0
+        STA H_P1
+        STA H_P2
+        STA H_P3
+        STA H_P4
+        STA H_P5
+        STA H_P6
+        STA H_P7
+        LDA ROW_HI,X
+        CLC
+        ADC #$1C
+        STA H_P0+1
+        ADC #$04
+        STA H_P1+1
+        ADC #$04
+        STA H_P2+1
+        ADC #$04
+        STA H_P3+1
+        ADC #$04
+        STA H_P4+1
+        ADC #$04
+        STA H_P5+1
+        ADC #$04
+        STA H_P6+1
+        ADC #$04
+        STA H_P7+1
+        RTS
+
+; Fill all 8 scanlines of column Y with ground byte pair (H_GE/H_GO).
+; When TMP_STRIPE != 0, use 50%-duty scanline halftone (even=color, odd=$80)
+; to match Lo-Res 25% luma colors: Dark Blue sky ($22) & Brown dirt ($88)!
+H_PUT_GROUND:
+        TYA
+        LSR A
+        BCS .PG_O
+        LDA H_GE
+        JMP .PG_W
+.PG_O:  LDA H_GO
+.PG_W:  STA (H_P0),Y
+        STA (H_P2),Y
+        STA (H_P4),Y
+        STA (H_P6),Y
+        LDX TMP_STRIPE
+        BEQ .PG_FL
+        LDA #$80
+.PG_FL: STA (H_P1),Y
+        STA (H_P3),Y
+        STA (H_P5),Y
+        STA (H_P7),Y
+        RTS
+
+; Fill all 8 scanlines of column Y with smooth diagonal curb line blended over
+; grass (outside) and checkerboard grey road asphalt (inside) — ZERO black halo!
+; H_TMP bit 0: 0 = down-left slope, 1 = down-right slope
+; H_TMP bit 1: 1 = vertical curb
+; H_TMP bit 2: 0 = left edge (grass=LSB, road=MSB), 1 = right edge (road=LSB, grass=MSB)
+H_PUT_CURB:
+        LDA H_TMP
+        STA H_COL_R        ; Save flags (bits 0..2)
+        TYA
+        LSR A
+        BCS .PK_ODD
+        LDA H_GE
+        STA H_TMP          ; H_TMP = ground byte for col Y
+        LDA #$55
+        STA H_COL_L        ; H_COL_L = even-scanline road byte for col Y
+        JMP .PK_GO
+.PK_ODD:LDA H_GO
+        STA H_TMP
+        LDA #$2A
+        STA H_COL_L
+.PK_GO: LDA #$00
+        STA H_KE           ; H_KE = scanline index 0..7
+.PK_LP: LDA H_COL_R
+        AND #$02
+        BEQ .PK_DG
+        LDA #$03           ; Vertical: left=px 0..1, curb=px 2..4 ($1C), right=px 5..6
+        LDX #$1C
+        BNE .PK_BL
+.PK_DG: LDA H_COL_R
+        AND #$01
+        BEQ .PK_DL
+        ; Down-right: mirror index = 7 - s
+        LDA #$07
+        SEC
+        SBC H_KE
+        TAX
+        JMP .PK_LD
+.PK_DL: LDX H_KE
+.PK_LD: LDA CURB_L_MASK,X
+        PHA
+        LDA CURB_GND_L,X
+        TAX
+        PLA
+        ; Now X = left-of-curb mask, A = curb mask (wait: swap so A=L, X=C!)
+        STA H_KO           ; H_KO = curb mask
+        TXA                ; A = left-of-curb mask
+        JMP .PK_BL2
+.PK_BL: STX H_KO           ; H_KO = curb mask
+.PK_BL2:PHA                ; Save L mask
+        ORA H_KO
+        EOR #$7F           ; A = right-of-curb mask (R)
+        TAX                ; X = R mask
+        PLA                ; A = L mask
+        ; Determine left vs right edge (bit 2 of H_COL_R)
+        PHA
+        LDA H_COL_R
+        AND #$04
+        BNE .PK_RE
+        ; Left edge: (ground & L) | (road & R) | curb (bit 7 matches TMP_STRIPE!)
+        PLA
+        JSR H_MASK_GND
+        STA SCR_PTR
+        TXA
+        AND H_COL_L
+        JMP .PK_FIN
+.PK_RE: ; Right edge: (road & L) | (ground & R) | curb (bit 7 matches TMP_STRIPE!)
+        PLA
+        AND H_COL_L
+        STA SCR_PTR
+        TXA
+        JSR H_MASK_GND
+.PK_FIN:ORA SCR_PTR
+        ORA H_KO
+        LDX TMP_STRIPE
+        BEQ .PK_WR         ; Green grass: keep bit 7 = 0 (TRUE GREEN, never orange!)
+        ORA #$80           ; Brown dirt: keep bit 7 = 1 (matches odd-stripe dirt palette!)
+.PK_WR: JSR H_WR_SUB
+        ; Alternate road asphalt byte for next scanline ($55 <-> $2A)
+        LDA H_COL_L
+        EOR #$7F
+        STA H_COL_L
+        INC H_KE
+        LDA H_KE
+        CMP #$08
+        BNE .PK_LP
+        RTS
+
+; Mask A with H_TMP (ground byte), or $00 on odd scanlines when TMP_STRIPE!=0
+; so the curb byte's dirt side matches H_PUT_GROUND's 50%-duty halftone!
+H_MASK_GND:
+        PHA
+        LDA TMP_STRIPE
+        BEQ .MG_AND
+        LDA H_KE
+        LSR A
+        BCC .MG_AND
+        PLA
+        LDA #$00
+        RTS
+.MG_AND:PLA
+        AND H_TMP
+        RTS
+
+H_WR_SUB:
+        PHA
+        LDA H_KE
+        ASL A
+        STY H_KO           ; Save col Y (H_KO free after OR!)
+        TAY
+        LDA H_P0,Y
+        STA SCR_PTR
+        LDA H_P0+1,Y
+        STA SCR_PTR+1
+        LDY H_KO
+        PLA
+        STA (SCR_PTR),Y
+        RTS
+
+CURB_L_MASK: DFB $60,$70,$38,$1C,$0E,$07,$03,$03
+CURB_GND_L:  DFB $1F,$0F,$07,$03,$01,$00,$00,$00
+
+; Fill all 8 scanlines of column Y with dim grey checkerboard road asphalt
+H_PUT_ROAD:
+        TYA
+        LSR A
+        BCS .PR_O
+        LDA #$55
+        STA (H_P0),Y
+        STA (H_P2),Y
+        STA (H_P4),Y
+        STA (H_P6),Y
+        LDA #$2A
+        STA (H_P1),Y
+        STA (H_P3),Y
+        STA (H_P5),Y
+        STA (H_P7),Y
+        RTS
+.PR_O:  LDA #$2A
+        STA (H_P0),Y
+        STA (H_P2),Y
+        STA (H_P4),Y
+        STA (H_P6),Y
+        LDA #$55
+        STA (H_P1),Y
+        STA (H_P3),Y
+        STA (H_P5),Y
+        STA (H_P7),Y
+        RTS
+
+; Fill all 8 scanlines of column Y with solid A (used for dash/car/tires)
+H_PUT_SOLID_A:
+        STA (H_P0),Y
+        STA (H_P1),Y
+        STA (H_P2),Y
+        STA (H_P3),Y
+        STA (H_P4),Y
+        STA (H_P5),Y
+        STA (H_P6),Y
+        STA (H_P7),Y
+        RTS
+
+; Write HGR1 invisible screen holes (so WAIT_VBL_IIP works on real ][+ when HIRES=1!):
+;   $2078..$3C78 = $5A (scanned at V=0..7 & V=192..199 VBL; Y>=1 rejects V=0..7!)
+;   $23F8..$3FF8 = $7F (scanned at V=56..63 & V=248..261!)
+H_WRITE_HOLES:
+        LDX #$00
+.HWH_P: TXA
+        ASL A
+        ASL A
+        CLC
+        ADC #$20           ; $20, $24, $28, $2C, $30, $34, $38, $3C
+        STA SCR_PTR+1
+        LDA #$78
+        STA SCR_PTR
+        LDA #$5A
+        LDY #$07
+.HWH_0: STA (SCR_PTR),Y
+        DEY
+        BPL .HWH_0
+        LDA SCR_PTR+1
+        ORA #$03           ; $23, $27, $2B, $2F, $33, $37, $3B, $3F
+        STA SCR_PTR+1
+        LDA #$F8
+        STA SCR_PTR
+        LDA #$7F
+        LDY #$07
+.HWH_7: STA (SCR_PTR),Y
+        DEY
+        BPL .HWH_7
+        INX
+        CPX #$08
+        BNE .HWH_P
+        RTS
+
+; Set ground/curb HGR colors for road row X (0..13)
+H_SET_STRIPE_CLRS:
+        LDA ROAD_ST,X
+        AND #$01
+        STA TMP_STRIPE
+        BNE .HS_1
+        ; Even stripe: Green ground ($2A,$55), White/Green curb ($7F,$7F)
+        LDA #$2A
+        STA H_GE
+        LDA #$55
+        STA H_GO
+        LDA #$7F
+        STA H_KE
+        STA H_KO
+        RTS
+.HS_1:  ; Odd stripe: Orange ground ($AA,$D5), Orange curb ($AA,$D5)
+        LDA #$AA
+        STA H_GE
+        STA H_KE
+        LDA #$D5
+        STA H_GO
+        STA H_KO
+        RTS
+
+; Full initial HGR1 render (sky + mountains + 14 road rows + cars + Ferrari + holes)
+INIT_HGR1_FULL:
+        ; 1) Sky rows 0..3: match SKY_CLR = ($22, $22, $66, $66)!
+        ;    Rows 0..1 = 50%-duty Dark Blue (TMP_STRIPE=1); Rows 2..3 = solid Blue (TMP_STRIPE=0)
+        LDA #$D5
+        STA H_GE
+        LDA #$AA
+        STA H_GO
+        LDX #$00
+.IH_SK: TXA
+        PHA
+        CMP #$02
+        BCS .IH_S2
+        LDA #$01
+        BNE .IH_SS
+.IH_S2: LDA #$00
+.IH_SS: STA TMP_STRIPE
+        JSR H_SET_PTRS
+        LDY #39
+.IH_SC: JSR H_PUT_GROUND
+        DEY
+        BPL .IH_SC
+        PLA
+        TAX
+        INX
+        CPX #$04
+        BNE .IH_SK
+
+        ; 1b) Sunset Orange Sun on Row 1, cols 31..32 (matches Lo-Res $0880+31/+32!)
+        JSR H_DRAW_SUN
+        ; 2) Mountains rows 4..5
+        LDA #$FF
+        STA H_LAST_BG
+        JSR DRAW_HGR_MTNS
+
+        ; 3) Full 14 road rows (text rows 6..19)
+        LDX #$00
+.IH_RD: STX ROW_I
+        JSR H_DRAW_FULL_ROW
+        LDX ROW_I
+        INX
+        CPX #14
+        BNE .IH_RD
+
+        ; 4) Initial overlays + screen holes
+        JSR DRAW_HGR_OVERLAYS
+        JSR H_WRITE_HOLES
+        RTS
+
+H_LAST_BG:  DFB $FF
+H_OLD_FER:  DFB 17
+H_OLD_CROW: DFB $FF,$FF
+H_OLD_CX0:  DFB $00,$00
+H_OLD_CW:   DFB $00,$00
+
+; Update HGR1 mountain rows 4..5 only when BG_OFF changes
+DRAW_HGR_MTNS:
+        LDA BG_OFF
+        CMP H_LAST_BG
+        BEQ .DHM_RT
+        STA H_LAST_BG
+        ; Row 4: Shaped diagonal mountain ridge (Blue sky top, Violet peak bottom!)
+        LDX #$04
+        JSR H_SET_PTRS
+        LDX BG_OFF
+        LDY #$00
+.DM4:   LDA MTN_TX4,X
+        CMP #$A0
+        BEQ .DM4_S
+        ; Sloped mountain peak: sky top 2 lines, violet body bottom 6 lines
+        TYA
+        LSR A
+        BCS .DM4_VO
+        LDA #$D5
+        STA (H_P0),Y
+        STA (H_P1),Y
+        LDA #$55
+        BNE .DM4_V
+.DM4_VO:LDA #$AA
+        STA (H_P0),Y
+        STA (H_P1),Y
+        LDA #$2A
+.DM4_V: STA (H_P2),Y
+        STA (H_P3),Y
+        STA (H_P4),Y
+        STA (H_P5),Y
+        STA (H_P6),Y
+        STA (H_P7),Y
+        JMP .DM4_N
+.DM4_S: TYA
+        LSR A
+        BCS .DM4_SO
+        LDA #$D5
+        BNE .DM4_SW
+.DM4_SO:LDA #$AA
+.DM4_SW:JSR H_PUT_SOLID_A
+.DM4_N: INX
+        INY
+        CPY #40
+        BNE .DM4
+        ; Row 5: solid deep Violet/Blue mountain base
+        LDA #$00
+        STA TMP_STRIPE
+        LDX #$05
+        JSR H_SET_PTRS
+        LDA #$55
+        STA H_GE
+        LDA #$2A
+        STA H_GO
+        LDY #39
+.DM5:   JSR H_PUT_GROUND
+        DEY
+        BPL .DM5
+.DHM_RT:RTS
+
+; Draw all 40 columns of HGR1 road row ROW_I (0..13)
+H_DRAW_FULL_ROW:
+        LDX ROW_I
+        JSR H_SET_STRIPE_CLRS
+        LDA ROAD_CX,X
+        STA TMP_C
+        SEC
+        SBC ROAD_HW,X
+        STA TMP_L
+        LDA TMP_C
+        CLC
+        ADC ROAD_HW,X
+        STA TMP_R
+        TXA
+        CLC
+        ADC #$06
+        TAX
+        JSR H_SET_PTRS
+
+.HFR_N: LDY #$00
+.HFR_L: TYA
+        SEC
+        SBC TMP_L
+        BMI .HFR_G
+        BEQ .HFR_K
+        TYA
+        SEC
+        SBC TMP_R
+        BMI .HFR_A
+        BEQ .HFR_K
+.HFR_G: JSR H_PUT_GROUND
+        JMP .HFR_NX
+.HFR_K: ; Choose diagonal curb slope from neighbor row (smooth straight lines!)
+        CPY TMP_C
+        BCS .HFR_KR
+        ; Left edge: compare next row's left edge (default down-left if row 13)
+        LDA #$00           ; bit 0=0 -> down-left slope
+        STA H_TMP
+        LDX ROW_I
+        CPX #13
+        BCS .HFR_KD
+        INX
+        LDA ROAD_CX,X
+        SEC
+        SBC ROAD_HW,X
+        CMP TMP_L
+        BEQ .HFR_KV
+        BPL .HFR_KS
+        JMP .HFR_KD
+.HFR_KR:; Right edge: set bit 2 ($04) so road=LSB, grass=MSB
+        LDA #$05           ; bit 0=1 (down-right) | bit 2=1 (right edge)
+        STA H_TMP
+        LDX ROW_I
+        CPX #13
+        BCS .HFR_KD
+        INX
+        LDA ROAD_CX,X
+        CLC
+        ADC ROAD_HW,X
+        CMP TMP_R
+        BEQ .HFR_KVR
+        BPL .HFR_KD
+        LDA #$04           ; curving left -> down-left right-edge curb!
+        STA H_TMP
+        JMP .HFR_KD
+.HFR_KS:LDA #$01           ; curving right -> down-right left-edge curb!
+        STA H_TMP
+        JMP .HFR_KD
+.HFR_KVR:
+        LDA #$06           ; straight vertical right-edge curb
+        STA H_TMP
+        JMP .HFR_KD
+.HFR_KV:LDA #$02           ; straight vertical left-edge curb
+        STA H_TMP
+.HFR_KD:JSR H_PUT_CURB
+        JMP .HFR_NX
+.HFR_A: ; Road asphalt (checkered finish line ONLY on the road when ROW_I==CHK_ROW!)
+        LDX ROW_I
+        CPX CHK_ROW
+        BNE .HFR_NC
+        TYA
+        LSR A
+        BCS .HFR_CB
+        LDA #$FF
+        BNE .HFR_CW
+.HFR_CB:LDA #$80
+.HFR_CW:JSR H_PUT_SOLID_A
+        JMP .HFR_NX
+.HFR_NC:LDA TMP_STRIPE
+        BEQ .HFR_AR
+        TYA
+        CMP TMP_C
+        BNE .HFR_AR
+        LDA #$FF
+        JSR H_PUT_SOLID_A
+        JMP .HFR_NX
+.HFR_AR:JSR H_PUT_ROAD
+.HFR_NX:INY
+        CPY #40
+        BEQ .HFR_DN
+        JMP .HFR_L
+.HFR_DN: ; Draw roadside palm trees on this row if ROAD_ST,X bit 1 is set!
+        LDX ROW_I
+        LDA ROAD_ST,X
+        AND #$02
+        BEQ .HFR_RT
+        LDA TMP_L
+        SEC
+        SBC #$03
+        JSR H_DRAW_PALM
+        LDA TMP_R
+        CLC
+        ADC #$03
+        JSR H_DRAW_PALM
+.HFR_RT:RTS
+
+; Draw a crisp palm tree blended over exact ground color (zero black box!)
+; at column A (clipped to 0..39) on current H_P0..H_P7!
+H_DRAW_PALM:
+        BMI .HP_RT
+        CMP #40
+        BCS .HP_RT
+        TAY
+        ; Compute ground byte for col Y (even=H_GE, odd=H_GO)
+        LSR A
+        BCS .HP_GO
+        LDA H_GE
+        JMP .HP_GD
+.HP_GO: LDA H_GO
+.HP_GD: STA H_TMP
+        ; Fronds (top 4 lines: green canopy over ground, preserving bit 7!)
+        AND #$7F
+        AND #$41           ; keep outer ground dots on scanline 0
+        ORA #$3E           ; green frond crown
+        STA (H_P0),Y
+        LDA #$7F           ; bright frond highlight tip
+        STA (H_P1),Y
+        LDA H_TMP
+        AND #$7F
+        ORA #$55           ; green lower fronds
+        STA (H_P2),Y
+        LDA H_TMP
+        AND #$7F
+        AND #$41
+        ORA #$2A
+        STA (H_P3),Y
+        ; Trunk (bottom 4 lines: centered 3px trunk $1C blended over ground!)
+        LDA H_TMP
+        AND #$63           ; keep left/right ground bits (bits 0,1,5,6)
+        ORA #$1C           ; warm brown/orange trunk (bits 2,3,4)
+        STA (H_P4),Y
+        STA (H_P6),Y
+        ; Odd scanlines: respect TMP_STRIPE 50%-duty dirt halftone!
+        LDX TMP_STRIPE
+        BEQ .HP_TR
+        LDA #$9C           ; dirt odd scanline = $80 | trunk $1C
+.HP_TR: STA (H_P5),Y
+        STA (H_P7),Y
+.HP_RT: RTS
+
+; Draw rounded Sunset Orange/Yellow sun on Row 1, cols 31..32 blended over Dark Blue sky!
+; Row 1 sky: odd col 31 = $AA (even lines) / $80 (odd lines); even col 32 = $D5 / $80
+H_DRAW_SUN:
+        LDX #$01
+        JSR H_SET_PTRS
+        LDY #31
+        LDA #$E0           ; P1 (odd): sky=$80 -> $E0
+        STA (H_P1),Y
+        LDA #$FE           ; P2 (even): sky=$AA | $7C -> $FE
+        STA (H_P2),Y
+        LDA #$FE           ; P3 (odd): sky=$80 -> $FE
+        STA (H_P3),Y
+        LDA #$FF           ; P4..P5 full width
+        STA (H_P4),Y
+        STA (H_P5),Y
+        LDA #$FE           ; P6 (even): sky=$AA | $7C -> $FE
+        STA (H_P6),Y
+        LDY #32
+        LDA #$87           ; P1 (odd): sky=$80 -> $87
+        STA (H_P1),Y
+        LDA #$DF           ; P2 (even): sky=$D5 | $1F -> $DF
+        STA (H_P2),Y
+        LDA #$BF           ; P3 (odd): sky=$80 -> $BF
+        STA (H_P3),Y
+        LDA #$FF           ; P4..P5 full width
+        STA (H_P4),Y
+        STA (H_P5),Y
+        LDA #$DF           ; P6 (even): sky=$D5 | $1F -> $DF
+        STA (H_P6),Y
+        RTS
+
+; Incremental HGR1 road renderer: X = start road row, A = end road row (exclusive)
+DRAW_HGR_ROWS:
+        STA H_ROW_END
+.DHR_LP:STX ROW_I
+        CPX CHK_ROW
+        BEQ .DHR_FL
+        CPX OLD_CHK_ROW
+        BEQ .DHR_FL
+        LDA ROAD_CX,X
+        CMP OLD_CX,X
+        BNE .DHR_CH
+        LDA ROAD_ST,X
+        EOR OLD_ST,X
+        AND #$03           ; Redraw if stripe (bit 0) OR palm tree (bit 1) changed!
+        BNE .DHR_CH
+        JMP .DHR_NX        ; Unchanged row! Skip in ~20 cycles!
+
+.DHR_FL:JSR H_DRAW_FULL_ROW
+        JMP .DHR_NX
+
+.DHR_CH:
+        ; Redraw changed row on HGR1 (runs off-screen during odd frame active display!)
+        JSR H_DRAW_FULL_ROW
+
+.DHR_NX:LDX ROW_I
+        INX
+        CPX H_ROW_END
+        BNE .DHR_LP
+        RTS
+
+; Draw HGR1 overlays: erase/draw shaped traffic cars + shaped Ferrari Testarossa!
+DRAW_HGR_OVERLAYS:
+        ; 1) Erase old traffic cars (X = 0..1)
+        LDX #$00
+.HEC_L: LDA H_OLD_CROW,X
+        CMP #$FF
+        BEQ .HEC_N
+        TXA
+        PHA
+        LDA H_OLD_CROW,X
+        TAY
+        STY H_TMP
+        LDX H_TMP
+        JSR H_SET_PTRS
+        PLA
+        TAX
+        PHA
+        LDY H_OLD_CX0,X
+        LDA H_OLD_CW,X
+        STA H_TMP
+.HEC_C: CPY #40
+        BCS .HEC_D
+        JSR H_PUT_ROAD
+.HEC_D: INY
+        DEC H_TMP
+        BNE .HEC_C
+        PLA
+        TAX
+        ; If old car was W=4 and row < 19, also erase its big tires on row + 1!
+        LDA H_OLD_CW,X
+        CMP #$04
+        BNE .HEC_N
+        LDA H_OLD_CROW,X
+        CMP #19
+        BCS .HEC_N
+        TXA
+        PHA
+        LDA H_OLD_CROW,X
+        CLC
+        ADC #$01
+        TAX
+        JSR H_SET_PTRS
+        PLA
+        TAX
+        LDY H_OLD_CX0,X
+        CPY #40
+        BCS .HEC_T2
+        JSR H_PUT_ROAD
+.HEC_T2:TYA
+        CLC
+        ADC #$03
+        TAY
+        CPY #40
+        BCS .HEC_N
+        JSR H_PUT_ROAD
+.HEC_N: INX
+        CPX #$02
+        BNE .HEC_L
+
+        ; 2) Draw new shaped traffic cars (X = 0..1)
+        LDX #$00
+.HDC_L: TXA
+        PHA
+        JSR CALC_CAR_POS
+        PLA
+        TAX
+        LDA TMP_ROW
+        STA H_OLD_CROW,X
+        LDA TMP_CAR_X
+        STA H_OLD_CX0,X
+        LDA TMP_W
+        STA H_OLD_CW,X
+        ; Map CAR_CLR[X] ($66 Blue, $99 Orange, $33 Violet, $CC Green) -> HGR1 pair (H_GE/H_GO)
+        LDA CAR_CLR,X
+        CMP #$66
+        BNE .CC_99
+        LDA #$D5
+        STA H_GE
+        LDA #$AA
+        STA H_GO
+        JMP .CC_GO
+.CC_99: CMP #$99
+        BNE .CC_33
+        LDA #$AA
+        STA H_GE
+        LDA #$D5
+        STA H_GO
+        JMP .CC_GO
+.CC_33: CMP #$33
+        BNE .CC_CC
+        LDA #$55
+        STA H_GE
+        LDA #$2A
+        STA H_GO
+        JMP .CC_GO
+.CC_CC: LDA #$2A
+        STA H_GE
+        LDA #$55
+        STA H_GO
+.CC_GO: TXA
+        PHA
+        LDX TMP_ROW
+        JSR H_SET_PTRS
+        LDY TMP_CAR_X
+        LDA TMP_W
+        STA H_TMP
+.HDC_C: CPY #40
+        BCS .HDC_D
+        ; Shaped car silhouette blended over checkerboard asphalt (zero black box!)
+        TYA
+        LSR A
+        BCS .HDC_AO
+        LDA #$2A           ; Odd-scanline road byte for even col
+        BNE .HDC_AB
+.HDC_AO:LDA #$55           ; Odd-scanline road byte for odd col
+.HDC_AB:AND #$43           ; Keep road dots outside roof/tires (bits 0,1,6)
+        ORA #$BC           ; Tapered roof/windshield
+        STA (H_P1),Y
+        LDA #$FF           ; Bright rear glass highlight
+        STA (H_P2),Y
+        TYA
+        LSR A
+        BCS .HDC_CO
+        LDA H_GE
+        JMP .HDC_CB
+.HDC_CO:LDA H_GO
+.HDC_CB:STA (H_P3),Y
+        STA (H_P4),Y
+        STA (H_P5),Y
+        STA (H_P6),Y
+.HDC_D: INY
+        DEC H_TMP
+        BNE .HDC_C
+        PLA
+        TAX
+        ; Close car (W=4, row < 19): draw BIG 8-scanline dark tires on row + 1 matching Lo-Res!
+        LDA TMP_W
+        CMP #$04
+        BNE .HDC_NX
+        LDA TMP_ROW
+        CMP #19
+        BCS .HDC_NX
+        TXA
+        PHA
+        LDA TMP_ROW
+        CLC
+        ADC #$01
+        TAX
+        JSR H_SET_PTRS
+        LDY TMP_CAR_X
+        LDA #$80
+        CPY #40
+        BCS .HDC_R2
+        JSR H_PUT_SOLID_A
+.HDC_R2:TYA
+        CLC
+        ADC #$03
+        TAY
+        CPY #40
+        BCS .HDC_R3
+        LDA #$80
+        JSR H_PUT_SOLID_A
+.HDC_R3:PLA
+        TAX
+.HDC_NX:INX
+        CPX #$02
+        BEQ .HDC_DN
+        JMP .HDC_L
+.HDC_DN:
+
+        ; 3) Erase old Ferrari cleanly (restores exact grass/dirt/curb/asphalt/dash!)
+        LDX #11
+        JSR H_ERASE_FER_ROW
+        LDX #12
+        JSR H_ERASE_FER_ROW
+        LDX #13
+        JSR H_ERASE_FER_ROW
+
+        ; 4) Draw shaped Ferrari Testarossa bitmap (24 scanlines x 5 bytes!)
+        ; Recompute NEW_FER_X here so TXT/HI (which skips DRAW_LORES_OVERLAYS) stays synced!
+        LDA #17
+        CLC
+        ADC STEER_VIS
+        STA NEW_FER_X
+        LDX #17
+        JSR H_SET_PTRS
+        LDX #0
+        JSR H_BLIT_FER_ROW
+        LDX #18
+        JSR H_SET_PTRS
+        LDX #40
+        JSR H_BLIT_FER_ROW
+        ; Brake lights (twin bright glows) when BRAKE_TMR != 0
+        LDA BRAKE_TMR
+        BEQ .HF_CR
+        LDY NEW_FER_X
+        INY
+        LDA #$FF
+        STA (H_P2),Y
+        STA (H_P3),Y
+        INY
+        INY
+        STA (H_P2),Y
+        STA (H_P3),Y
+.HF_CR: ; Crash flash when CRASH_TMR != 0 and (TICK & 1) != 0
+        LDA CRASH_TMR
+        BEQ .HF_19
+        LDA TICK
+        AND #$01
+        BEQ .HF_19
+        LDY NEW_FER_X
+        LDA #$FF
+        LDX #$05
+.HF_FL: STA (H_P2),Y
+        STA (H_P3),Y
+        STA (H_P4),Y
+        INY
+        DEX
+        BNE .HF_FL
+.HF_19: LDX #19
+        JSR H_SET_PTRS
+        LDX #80
+        JSR H_BLIT_FER_ROW
+
+        LDA NEW_FER_X
+        STA H_OLD_FER
+        RTS
+
+; Blit 5x8 shaped Ferrari slice starting at FER_HGR_BMP + X onto H_P0..H_P7
+; $00 = transparent (leaves freshly-erased road asphalt underneath!)
+H_BLIT_FER_ROW:
+        LDY NEW_FER_X
+        LDA #$05
+        STA H_TMP
+.HBF_C: LDA FER_HGR_BMP+0,X
+        BEQ .H0
+        STA (H_P0),Y
+.H0:    LDA FER_HGR_BMP+5,X
+        BEQ .H1
+        STA (H_P1),Y
+.H1:    LDA FER_HGR_BMP+10,X
+        BEQ .H2
+        STA (H_P2),Y
+.H2:    LDA FER_HGR_BMP+15,X
+        BEQ .H3
+        STA (H_P3),Y
+.H3:    LDA FER_HGR_BMP+20,X
+        BEQ .H4
+        STA (H_P4),Y
+.H4:    LDA FER_HGR_BMP+25,X
+        BEQ .H5
+        STA (H_P5),Y
+.H5:    LDA FER_HGR_BMP+30,X
+        BEQ .H6
+        STA (H_P6),Y
+.H6:    LDA FER_HGR_BMP+35,X
+        BEQ .H7
+        STA (H_P7),Y
+.H7:    INX
+        INY
+        DEC H_TMP
+        BNE .HBF_C
+        RTS
+
+; Shaped Ferrari Testarossa bitmap (24 scanlines x 5 bytes = 35x24 px!)
+; $00=TRANSPARENT (asphalt shows through!), outer edge empty bits filled with asphalt dots!
+FER_HGR_BMP:
+        ; Row 17: tapered cabin roof, angled A-pillars, tinted windshield, glare strip
+        DFB $00,$00,$FE,$00,$00   ; roof top edge (transparent corners!)
+        DFB $00,$E2,$FF,$A7,$00   ; tapered upper roof (asphalt outer dots)
+        DFB $00,$F9,$FF,$BF,$00   ; upper windshield frame
+        DFB $00,$FD,$DF,$FF,$00   ; windshield glare left
+        DFB $00,$FE,$80,$FF,$00   ; dark tinted glass
+        DFB $00,$FF,$AA,$FF,$00   ; rear deck reflection
+        DFB $B5,$FF,$D5,$FF,$AD   ; side mirrors + shoulder (asphalt outer dots)
+        DFB $FD,$D5,$AA,$D5,$BF   ; rear hood deck
+        ; Row 18: wide flared fenders, side strakes, taillight bar
+        DFB $FF,$AA,$D5,$AA,$FF   ; rear fender arch
+        DFB $FF,$D5,$AA,$D5,$FF   ; upper rear fascia
+        DFB $FF,$80,$80,$80,$FF   ; black rear grille/strakes
+        DFB $AA,$FF,$D5,$FF,$AA   ; twin taillight trim
+        DFB $D5,$AA,$FF,$AA,$D5   ; center plate highlight
+        DFB $AA,$D5,$AA,$D5,$AA   ; wide lower body
+        DFB $FF,$80,$AA,$80,$FF   ; exhaust / strake slots
+        DFB $FF,$D5,$80,$D5,$FF   ; lower bumper curve
+        ; Row 19: crisp dark left/right tires (cols 0 & 4), transparent asphalt between tires!
+        DFB $00,$AA,$D5,$AA,$00   ; lower bumper trim (asphalt outer corners!)
+        DFB $00,$80,$00,$80,$00   ; twin exhaust tips / shadow
+        DFB $80,$00,$00,$00,$80   ; upper tire arc (road asphalt between!)
+        DFB $80,$00,$00,$00,$80   ; full dark tire
+        DFB $80,$00,$00,$00,$80   ; full dark tire
+        DFB $80,$00,$00,$00,$80   ; lower dark tire
+        DFB $80,$00,$00,$00,$80   ; tire contact patch
+        DFB $00,$00,$00,$00,$00   ; clean road asphalt underneath!
+
+; Erase 5-col Ferrari footprint on road row X (11..13) using the real terrain:
+;   - Overlaps left/right curb (TMP_L/TMP_R) -> redraw full row (restores grass/dirt/curb/dash!)
+;   - Pure off-road (left or right) -> H_PUT_GROUND (true green grass / halftone dirt!)
+;   - Pure on-road -> fast H_PUT_ROAD (asphalt!)
+H_ERASE_FER_ROW:
+        STX ROW_I
+        JSR H_SET_STRIPE_CLRS
+        LDA ROAD_CX,X
+        STA TMP_C
+        SEC
+        SBC ROAD_HW,X
+        STA TMP_L
+        LDA TMP_C
+        CLC
+        ADC ROAD_HW,X
+        STA TMP_R
+        LDA H_OLD_FER
+        CLC
+        ADC #$04
+        STA H_TMP
+        LDA TMP_L
+        BMI .HEF_CKR
+        CMP H_OLD_FER
+        BCC .HEF_CKR
+        CMP H_TMP
+        BCC .HEF_FUL
+        BEQ .HEF_FUL
+.HEF_CKR:
+        LDA TMP_R
+        BMI .HEF_NO
+        CMP H_OLD_FER
+        BCC .HEF_NO
+        CMP H_TMP
+        BCC .HEF_FUL
+        BEQ .HEF_FUL
+.HEF_NO:TXA
+        CLC
+        ADC #$06
+        TAX
+        JSR H_SET_PTRS
+        LDA H_OLD_FER
+        SEC
+        SBC TMP_L
+        BMI .HEF_GR
+        LDA TMP_R
+        SEC
+        SBC H_OLD_FER
+        BMI .HEF_GR
+        LDY H_OLD_FER
+        LDA #$05
+        STA H_TMP
+.HEF_L: JSR H_PUT_ROAD
+        INY
+        DEC H_TMP
+        BNE .HEF_L
+        RTS
+.HEF_GR:LDY H_OLD_FER
+        LDA #$05
+        STA H_TMP
+.HEF_G: JSR H_PUT_GROUND
+        INY
+        DEC H_TMP
+        BNE .HEF_G
+        RTS
+.HEF_FUL:
+        JMP H_DRAW_FULL_ROW
+
+; ============================================================================
+; 11. 5x7 HI-RES FONT & TITLE / GAME OVER PLAQUE RENDERER (HGR1 $2000-$3FFF)
+; ============================================================================
+; Copies rendered Text Page 1 plaque (cols 8..31) straight onto HGR1 using a
+; crisp 5x7 uppercase/digit/symbol font (dark $80 background, white $FF text).
+; Works identically for both TITLE_SCREEN (rows 8..13) and GAME_OVER (rows 8..14),
+; so live SCORE and STAGE digits appear automatically with zero duplication!
+; ============================================================================
+
+H_DRAW_TT_PLAQUE:
+        LDA #14            ; rows 8..13 (exclusive end = 14)
+        BNE H_DRAW_PLAQUE
+H_DRAW_GO_PLAQUE:
+        LDA #15            ; rows 8..14 (exclusive end = 15)
+H_DRAW_PLAQUE:
+        STA H_ROW_END
+        LDA #$08
+        STA ROW_I
+.HDP_R: LDX ROW_I
+        JSR H_SET_PTRS
+        LDX ROW_I
+        LDA ROW_LO,X
+        STA SCR_PTR
+        LDA ROW_HI,X
+        STA SCR_PTR+1
+        LDY #$08           ; cols 8..31 (24 chars)
+.HDP_C: STY H_COL_L
+        LDA (SCR_PTR),Y
+        JSR H_PUT_GLYPH_AT
+        INY
+        CPY #32
+        BNE .HDP_C
+        INC ROW_I
+        LDA ROW_I
+        CMP H_ROW_END
+        BEQ .HDP_DN
+        JMP .HDP_R
+.HDP_DN:RTS
+
+; Draw ASCII/Apple-II char A onto H_P0..H_P7 at column H_COL_L (preserves Y = H_COL_L)
+H_PUT_GLYPH_AT:
+        AND #$7F
+        JSR H_MAP_GLYPH
+        STA H_TMP
+        LDA #$00
+        STA H_COL_R
+        LDA H_TMP
+        ASL A
+        ROL H_COL_R
+        ASL A
+        ROL H_COL_R
+        ASL A
+        ROL H_COL_R
+        SEC
+        SBC H_TMP
+        BCS .HPG_NB
+        DEC H_COL_R
+.HPG_NB:CLC
+        ADC #<HGR_FONT
+        STA H_KE
+        LDA H_COL_R
+        ADC #>HGR_FONT
+        STA H_KO
+        LDY #$00
+        LDA (H_KE),Y
+        LDY H_COL_L
+        STA (H_P0),Y
+        LDY #$01
+        LDA (H_KE),Y
+        LDY H_COL_L
+        STA (H_P1),Y
+        LDY #$02
+        LDA (H_KE),Y
+        LDY H_COL_L
+        STA (H_P2),Y
+        LDY #$03
+        LDA (H_KE),Y
+        LDY H_COL_L
+        STA (H_P3),Y
+        LDY #$04
+        LDA (H_KE),Y
+        LDY H_COL_L
+        STA (H_P4),Y
+        LDY #$05
+        LDA (H_KE),Y
+        LDY H_COL_L
+        STA (H_P5),Y
+        LDY #$06
+        LDA (H_KE),Y
+        LDY H_COL_L
+        STA (H_P6),Y
+        LDA #$80
+        STA (H_P7),Y
+        RTS
+
+; Sync Hi-Res upper-sky checkpoint banner (Row 2, cols 8..30)
+SYNC_CHK_BAN_HGR:
+        LDA CHK_MSG_TMR
+        BEQ .SBH_0
+        LDA #$01
+.SBH_0: CMP CHK_BAN_TX
+        BEQ .SBH_RT
+        STA CHK_BAN_TX
+        TAX
+        BEQ .SBH_CL
+        LDX #$02
+        JSR H_SET_PTRS
+        LDX #$00
+.SBH_D: TXA
+        CLC
+        ADC #$08
+        STA H_COL_L
+        LDA CHK_BAN_STR,X
+        STX H_ROW_END
+        JSR H_PUT_GLYPH_AT
+        LDX H_ROW_END
+        INX
+        CPX #23
+        BNE .SBH_D
+        RTS
+.SBH_CL:LDX #$02
+        JSR H_SET_PTRS
+        LDA #$D5
+        STA H_GE
+        LDA #$AA
+        STA H_GO
+        LDA #$00
+        STA TMP_STRIPE
+        LDY #30
+.SBH_C: JSR H_PUT_GROUND
+        DEY
+        CPY #$07
+        BNE .SBH_C
+.SBH_RT:RTS
+
+; Map standard ASCII ($20..$5A) -> glyph index 0..41:
+;   0..25: A..Z | 26..35: 0..9 | 36: ' ' | 37: '+' | 38: '-' | 39: ':' | 40: '!' | 41: '/'
+H_MAP_GLYPH:
+        CMP #$41           ; 'A'..'Z'?
+        BCC .HG_D
+        CMP #$5B
+        BCS .HG_SP
+        SEC
+        SBC #$41
+        RTS
+.HG_D:  CMP #$30           ; '0'..'9'?
+        BCC .HG_P
+        CMP #$3A
+        BCS .HG_COL
+        SEC
+        SBC #$16           ; $30 - 26 = $16
+        RTS
+.HG_COL:CMP #$3A           ; ':'
+        BNE .HG_SP
+        LDA #39
+        RTS
+.HG_P:  CMP #$2B           ; '+'
+        BNE .HG_M
+        LDA #37
+        RTS
+.HG_M:  CMP #$2D           ; '-'
+        BNE .HG_E
+        LDA #38
+        RTS
+.HG_E:  CMP #$21           ; '!'
+        BNE .HG_SL
+        LDA #40
+        RTS
+.HG_SL: CMP #$2F           ; '/'
+        BNE .HG_SP
+        LDA #41
+        RTS
+.HG_SP: LDA #36            ; default: space
+        RTS
+
+; 5x7 crisp Hi-Res font (bit7=1 white $80..$FF, LSB=leftmost pixel, bits 0..4 = 5px glyph)
+HGR_FONT:
+        ; 0..25: A..Z
+        DFB $9E,$B3,$B3,$BF,$B3,$B3,$B3  ; A
+        DFB $9F,$B3,$B3,$9F,$B3,$B3,$9F  ; B
+        DFB $9E,$B3,$83,$83,$83,$B3,$9E  ; C
+        DFB $9F,$B3,$B3,$B3,$B3,$B3,$9F  ; D
+        DFB $BF,$83,$83,$9F,$83,$83,$BF  ; E
+        DFB $BF,$83,$83,$9F,$83,$83,$83  ; F
+        DFB $9E,$B3,$83,$BF,$B3,$B3,$9E  ; G
+        DFB $B3,$B3,$B3,$BF,$B3,$B3,$B3  ; H
+        DFB $9E,$8C,$8C,$8C,$8C,$8C,$9E  ; I
+        DFB $BC,$98,$98,$98,$9B,$9B,$8E  ; J
+        DFB $B3,$9B,$8F,$87,$8F,$9B,$B3  ; K
+        DFB $83,$83,$83,$83,$83,$83,$BF  ; L
+        DFB $B3,$BF,$BD,$B3,$B3,$B3,$B3  ; M
+        DFB $B3,$B7,$BF,$BB,$B3,$B3,$B3  ; N
+        DFB $9E,$B3,$B3,$B3,$B3,$B3,$9E  ; O
+        DFB $9F,$B3,$B3,$9F,$83,$83,$83  ; P
+        DFB $9E,$B3,$B3,$B3,$BF,$9B,$BE  ; Q
+        DFB $9F,$B3,$B3,$9F,$8F,$9B,$B3  ; R
+        DFB $9E,$B3,$83,$9E,$B0,$B3,$9E  ; S
+        DFB $BF,$8C,$8C,$8C,$8C,$8C,$8C  ; T
+        DFB $B3,$B3,$B3,$B3,$B3,$B3,$9E  ; U
+        DFB $B3,$B3,$B3,$B3,$B3,$9E,$8C  ; V
+        DFB $B3,$B3,$B3,$B3,$BD,$BF,$B3  ; W
+        DFB $B3,$B3,$9E,$8C,$9E,$B3,$B3  ; X
+        DFB $B3,$B3,$9E,$8C,$8C,$8C,$8C  ; Y
+        DFB $BF,$B0,$98,$8C,$86,$83,$BF  ; Z
+        ; 26..35: 0..9
+        DFB $9E,$B3,$BB,$BF,$B7,$B3,$9E  ; 0
+        DFB $8C,$8E,$8C,$8C,$8C,$8C,$9E  ; 1
+        DFB $9E,$B3,$B0,$9C,$86,$83,$BF  ; 2
+        DFB $BF,$98,$8C,$98,$B0,$B3,$9E  ; 3
+        DFB $98,$9C,$9E,$9B,$BF,$98,$98  ; 4
+        DFB $BF,$83,$9F,$B0,$B0,$B3,$9E  ; 5
+        DFB $9C,$86,$83,$9F,$B3,$B3,$9E  ; 6
+        DFB $BF,$B0,$98,$8C,$86,$86,$86  ; 7
+        DFB $9E,$B3,$B3,$9E,$B3,$B3,$9E  ; 8
+        DFB $9E,$B3,$B3,$BE,$B0,$98,$8E  ; 9
+        ; 36..41: ' ', '+', '-', ':', '!', '/'
+        DFB $80,$80,$80,$80,$80,$80,$80  ; 36 ' '
+        DFB $80,$8C,$8C,$BF,$8C,$8C,$80  ; 37 '+'
+        DFB $80,$80,$80,$BF,$80,$80,$80  ; 38 '-'
+        DFB $80,$8C,$8C,$80,$8C,$8C,$80  ; 39 ':'
+        DFB $8C,$8C,$8C,$8C,$8C,$80,$8C  ; 40 '!'
+        DFB $B0,$B0,$98,$8C,$86,$83,$83  ; 41 '/'
